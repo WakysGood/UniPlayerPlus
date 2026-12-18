@@ -22,7 +22,12 @@ private val UniDarkColorScheme = darkColorScheme(
     onSurface = UniTextPrimary,
     surfaceVariant = UniSurfaceVariant,
     onSurfaceVariant = UniTextSecondary,
-    outline = UniDivider
+    outline = UniDivider,
+    error = UniError,
+    onError = UniBackground,
+    inverseSurface = UniSurfaceVariant,
+    inverseOnSurface = UniTextPrimary,
+    inversePrimary = UniPrimaryVariant
 )
 
 @Composable

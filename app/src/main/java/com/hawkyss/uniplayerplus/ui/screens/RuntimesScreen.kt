@@ -435,6 +435,7 @@ fun RuntimesScreen(
                 val fileName = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
                 val lowerFile = fileName.lowercase()
                 val isArchiveName = lowerFile.endsWith(".zip") ||
+                    lowerFile.endsWith(".tar") ||
                     lowerFile.endsWith(".tar.gz") || lowerFile.endsWith(".tgz") ||
                     lowerFile.endsWith(".tar.xz") || lowerFile.endsWith(".txz")
                 val pkg = RuntimePackage(

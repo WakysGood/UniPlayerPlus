@@ -223,7 +223,6 @@ class RuntimeManager(private val context: Context) {
             return@withContext Result.failure(Exception("El archivo comprimido no existe."))
         }
 
-        val lowerName = archiveFile.name.lowercase()
         val folderName = sanitizeFileName(stripArchiveExtension(archiveFile.name)).ifBlank {
             "${type.folderName}_${System.currentTimeMillis()}"
         }
@@ -233,36 +232,44 @@ class RuntimeManager(private val context: Context) {
         }
         destDir.mkdirs()
 
-        val canonicalDestPath = destDir.canonicalPath + File.separator
+        val canonicalDestDir = destDir.canonicalPath
 
         try {
             onStatus("Extrayendo ${archiveFile.name}...")
-            when {
-                lowerName.endsWith(".zip") -> {
-                    extractZip(archiveFile, destDir, canonicalDestPath)
+            val format = detectArchiveFormat(archiveFile)
+            when (format) {
+                ArchiveFormat.ZIP -> {
+                    extractZip(archiveFile, destDir, canonicalDestDir)
                 }
-                lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz") -> {
+                ArchiveFormat.TAR_GZ -> {
                     BufferedInputStream(archiveFile.inputStream()).use { raw ->
                         GZIPInputStream(raw).use { gz ->
                             TarArchiveInputStream(gz).use { tar ->
-                                extractTar(tar, destDir, canonicalDestPath)
+                                extractTar(tar, destDir, canonicalDestDir)
                             }
                         }
                     }
                 }
-                lowerName.endsWith(".tar.xz") || lowerName.endsWith(".txz") -> {
+                ArchiveFormat.TAR_XZ -> {
                     BufferedInputStream(archiveFile.inputStream()).use { raw ->
                         XZInputStream(raw).use { xz ->
                             TarArchiveInputStream(xz).use { tar ->
-                                extractTar(tar, destDir, canonicalDestPath)
+                                extractTar(tar, destDir, canonicalDestDir)
                             }
                         }
                     }
                 }
-                else -> {
+                ArchiveFormat.TAR -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        TarArchiveInputStream(raw).use { tar ->
+                            extractTar(tar, destDir, canonicalDestDir)
+                        }
+                    }
+                }
+                ArchiveFormat.UNKNOWN -> {
                     destDir.deleteRecursively()
                     return@withContext Result.failure(
-                        Exception("Formato no soportado (${archiveFile.name}). Usa .zip, .tar.gz o .tar.xz.")
+                        Exception("Formato no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz o .tar.xz.")
                     )
                 }
             }
@@ -337,10 +344,7 @@ class RuntimeManager(private val context: Context) {
                 }
             } ?: return@withContext Result.failure(Exception("No se pudo abrir el archivo seleccionado."))
 
-            val lower = fileName.lowercase()
-            val isSupportedArchive = lower.endsWith(".zip") ||
-                lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
-                lower.endsWith(".tar.xz") || lower.endsWith(".txz")
+            val isSupportedArchive = detectArchiveFormat(archiveFile) != ArchiveFormat.UNKNOWN
 
             val pkg = if (isSupportedArchive) {
                 val extractResult = extractRuntime(archiveFile, type, onStatus)
@@ -419,13 +423,15 @@ class RuntimeManager(private val context: Context) {
         return count
     }
 
-    private fun extractZip(archiveFile: File, destDir: File, canonicalDestPath: String) {
+    private fun extractZip(archiveFile: File, destDir: File, canonicalDestDir: String) {
+        val canonicalPrefix = canonicalDestDir + File.separator
         ZipInputStream(BufferedInputStream(archiveFile.inputStream())).use { zip ->
             var entry = zip.nextEntry
             val buffer = ByteArray(16 * 1024)
             while (entry != null) {
                 val outFile = File(destDir, entry.name)
-                if (!outFile.canonicalPath.startsWith(canonicalDestPath)) {
+                val canonicalTarget = outFile.canonicalPath
+                if (canonicalTarget != canonicalDestDir && !canonicalTarget.startsWith(canonicalPrefix)) {
                     throw SecurityException("Entrada ZIP inválida (Zip Slip): ${entry.name}")
                 }
                 if (entry.isDirectory) {
@@ -445,12 +451,14 @@ class RuntimeManager(private val context: Context) {
         }
     }
 
-    private fun extractTar(tar: TarArchiveInputStream, destDir: File, canonicalDestPath: String) {
+    private fun extractTar(tar: TarArchiveInputStream, destDir: File, canonicalDestDir: String) {
+        val canonicalPrefix = canonicalDestDir + File.separator
         var entry: TarArchiveEntry? = tar.nextEntry
         val buffer = ByteArray(16 * 1024)
         while (entry != null) {
             val outFile = File(destDir, entry.name)
-            if (!outFile.canonicalPath.startsWith(canonicalDestPath)) {
+            val canonicalTarget = outFile.canonicalPath
+            if (canonicalTarget != canonicalDestDir && !canonicalTarget.startsWith(canonicalPrefix)) {
                 throw SecurityException("Entrada TAR inválida (Zip Slip): ${entry.name}")
             }
             if (entry.isDirectory) {
@@ -468,6 +476,51 @@ class RuntimeManager(private val context: Context) {
                 }
             }
             entry = tar.nextEntry
+        }
+    }
+
+    private enum class ArchiveFormat {
+        ZIP, TAR_GZ, TAR_XZ, TAR, UNKNOWN
+    }
+
+    private fun detectArchiveFormat(file: File): ArchiveFormat {
+        // 1) Detectar por magic bytes (evita fallos cuando el archivo no trae extensión o fue renombrado)
+        runCatching {
+            val header = ByteArray(512)
+            val bytesRead = file.inputStream().use { it.read(header) }
+            if (bytesRead >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
+                return ArchiveFormat.TAR_GZ
+            }
+            if (bytesRead >= 6 &&
+                header[0] == 0xFD.toByte() && header[1] == 0x37.toByte() &&
+                header[2] == 0x7A.toByte() && header[3] == 0x58.toByte() &&
+                header[4] == 0x5A.toByte() && header[5] == 0x00.toByte()
+            ) {
+                return ArchiveFormat.TAR_XZ
+            }
+            if (bytesRead >= 4 &&
+                header[0] == 0x50.toByte() && header[1] == 0x4B.toByte() &&
+                (header[2] == 0x03.toByte() || header[2] == 0x05.toByte() || header[2] == 0x07.toByte())
+            ) {
+                return ArchiveFormat.ZIP
+            }
+            if (bytesRead >= 262 &&
+                header[257] == 'u'.code.toByte() && header[258] == 's'.code.toByte() &&
+                header[259] == 't'.code.toByte() && header[260] == 'a'.code.toByte() &&
+                header[261] == 'r'.code.toByte()
+            ) {
+                return ArchiveFormat.TAR
+            }
+        }
+
+        // 2) Fallback por extensión
+        val lower = file.name.lowercase()
+        return when {
+            lower.endsWith(".zip") -> ArchiveFormat.ZIP
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> ArchiveFormat.TAR_GZ
+            lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> ArchiveFormat.TAR_XZ
+            lower.endsWith(".tar") -> ArchiveFormat.TAR
+            else -> ArchiveFormat.UNKNOWN
         }
     }
 
@@ -578,6 +631,7 @@ class RuntimeManager(private val context: Context) {
     private fun hasSupportedArchiveExtension(name: String): Boolean {
         val lower = name.lowercase()
         return lower.endsWith(".zip") ||
+            lower.endsWith(".tar") ||
             lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
             lower.endsWith(".tar.xz") || lower.endsWith(".txz")
     }
@@ -644,6 +698,7 @@ class RuntimeManager(private val context: Context) {
         return when {
             lower.endsWith(".tar.xz") -> name.dropLast(7)
             lower.endsWith(".tar.gz") -> name.dropLast(7)
+            lower.endsWith(".tar") -> name.dropLast(4)
             lower.endsWith(".tgz") -> name.dropLast(4)
             lower.endsWith(".txz") -> name.dropLast(4)
             lower.endsWith(".zip") -> name.dropLast(4)

@@ -191,5 +191,15 @@ fun SplashScreen(
                 }
             }
         }
+
+        Text(
+            text = "create by hawkyss",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 28.dp)
+                .alpha(logoAlpha.value)
+        )
     }
 }

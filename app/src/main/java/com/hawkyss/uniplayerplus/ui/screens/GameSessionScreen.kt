@@ -66,6 +66,8 @@ import com.hawkyss.uniplayerplus.core.GameRepository
 import com.hawkyss.uniplayerplus.core.SettingsRepository
 import com.hawkyss.uniplayerplus.runtime.GameSessionManager
 import com.hawkyss.uniplayerplus.runtime.SessionState
+import com.hawkyss.uniplayerplus.ui.theme.UniError
+import com.hawkyss.uniplayerplus.ui.theme.UniWarning
 
 @Composable
 fun GameSessionScreen(
@@ -413,7 +415,7 @@ fun GameSessionScreen(
                     items(logs) { line ->
                         Text(
                             text = line,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = logLineColor(line),
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
                             lineHeight = 14.sp
@@ -422,6 +424,39 @@ fun GameSessionScreen(
                 }
             }
         }
+    }
+}
+
+private fun logLineColor(line: String): Color {
+    val lower = line.lowercase()
+    return when {
+        lower.contains("error") ||
+            lower.contains("falló") ||
+            lower.contains("fallo") ||
+            lower.contains("fail") ||
+            lower.contains("fatal") ||
+            lower.contains("exception") ||
+            lower.contains("crash") ||
+            lower.contains("segfault") ||
+            lower.contains("panic") ||
+            lower.contains("denegad") ||
+            lower.contains("denied") ||
+            lower.contains("no existe") ||
+            lower.contains("inválid") -> UniError
+
+        lower.contains("warn") ||
+            lower.contains("advertencia") ||
+            lower.contains("falta") ||
+            lower.contains("pendiente") ||
+            lower.contains("problema") ||
+            lower.contains("missing") ||
+            lower.contains("no instalad") ||
+            lower.contains("no encontrad") ||
+            lower.contains("timeout") ||
+            lower.contains("reintent") ||
+            lower.contains("deprecated") -> UniWarning
+
+        else -> Color.White
     }
 }
 
