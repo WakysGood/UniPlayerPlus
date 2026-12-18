@@ -9,6 +9,9 @@ data class LaunchSpec(
     val gameTitle: String,
     val prefixPath: String,
     val executablePath: String,
+    val gameFolderPath: String,
+    val saveFolderPath: String,
+    val saveInGameFolder: Boolean,
     val command: String,
     val environmentVariables: Map<String, String>,
     val missingRuntimes: List<RuntimeType>,
@@ -25,6 +28,16 @@ class LaunchConfigBuilder(private val filesDir: File) {
         detection: UnityDetectionResult = UnityGameDetector.detect(game.executablePath, game.folderPath)
     ): LaunchSpec {
         val prefixPath = File(filesDir, "prefixes/${game.id}").absolutePath
+        val resolvedFolder = detection.resolvedFolder ?: game.folderPath
+        val resolvedSaveFolder = game.saveFolderPath.ifBlank {
+            if (resolvedFolder.isNotBlank()) {
+                val lowerSave = File(resolvedFolder, "save")
+                val upperSaves = File(resolvedFolder, "Saves")
+                if (lowerSave.exists() && !upperSaves.exists()) lowerSave.absolutePath else upperSaves.absolutePath
+            } else {
+                ""
+            }
+        }
 
         val installedTypes = runtimes.filter { it.installed }.map { it.type }.toSet()
         val missingRuntimes = RuntimeType.entries.filter { it !in installedTypes }
@@ -115,7 +128,12 @@ class LaunchConfigBuilder(private val filesDir: File) {
             else -> detection.backend.label
         }
 
-        val escapedExec = game.executablePath.replace("\"", "\\\"")
+        val mountExec = if (resolvedFolder.isNotBlank() && File(resolvedFolder).isDirectory) {
+            "/mnt/game/${detection.executableName}"
+        } else {
+            game.executablePath
+        }
+        val escapedExec = mountExec.replace("\"", "\\\"")
         val command = "wine \"$escapedExec\""
 
         return LaunchSpec(
@@ -123,6 +141,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
             gameTitle = game.title,
             prefixPath = prefixPath,
             executablePath = game.executablePath,
+            gameFolderPath = resolvedFolder,
+            saveFolderPath = resolvedSaveFolder,
+            saveInGameFolder = settings.saveInGameFolder,
             command = command,
             environmentVariables = env,
             missingRuntimes = missingRuntimes,
@@ -139,6 +160,26 @@ class LaunchConfigBuilder(private val filesDir: File) {
             val escaped = value.replace("\"", "\\\"")
             appendLine("export $key=\"$escaped\"")
         }
+
+        if (spec.saveInGameFolder) {
+            val saveDirName = spec.saveFolderPath
+                .substringAfterLast("/")
+                .takeIf { it.equals("save", ignoreCase = true) || it.equals("Saves", ignoreCase = true) }
+                ?: "Saves"
+            appendLine()
+            appendLine("# Enlazar carpeta de guardados de Unity (AppData/LocalLow) hacia /mnt/game/$saveDirName")
+            appendLine("GAME_SAVE_DIR=\"/mnt/game/$saveDirName\"")
+            appendLine("if [ -d \"/mnt/game/save\" ] && [ ! -d \"/mnt/game/Saves\" ]; then")
+            appendLine("    GAME_SAVE_DIR=\"/mnt/game/save\"")
+            appendLine("fi")
+            appendLine("mkdir -p \"\$GAME_SAVE_DIR\"")
+            appendLine("mkdir -p \"\$WINEPREFIX/drive_c/users/steamuser/AppData\"")
+            appendLine("ln -sfn \"\$GAME_SAVE_DIR\" \"\$WINEPREFIX/drive_c/users/steamuser/AppData/LocalLow\"")
+        }
+
+        appendLine()
+        appendLine("# Directorio de trabajo del juego (para cargar *_Data, .assets, audio y texto)")
+        appendLine("cd \"/mnt/game\" 2>/dev/null || true")
         appendLine()
         appendLine("# Comando de lanzamiento listo para PRoot / Box64 / Wine")
         appendLine(spec.command)

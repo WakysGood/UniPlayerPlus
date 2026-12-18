@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -40,6 +42,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkyss.uniplayerplus.core.GameItem
+import com.hawkyss.uniplayerplus.core.StoragePathResolver
 import java.io.File
 import java.util.UUID
 
@@ -54,15 +57,16 @@ fun AddGameDialog(
 
     var title by remember { mutableStateOf(initialGame?.title ?: "") }
     var executablePath by remember { mutableStateOf(initialGame?.executablePath ?: "") }
-    var executableDisplay by remember {
+    var folderPath by remember { mutableStateOf(initialGame?.folderPath ?: "") }
+    var saveFolderPath by remember {
         mutableStateOf(
-            initialGame?.executablePath?.let { path ->
-                if (path.startsWith("content://")) path else File(path).name
+            initialGame?.saveFolderPath?.ifBlank {
+                StoragePathResolver.resolveDefaultSaveFolder(initialGame.folderPath)
             } ?: ""
         )
     }
-    var folderPath by remember { mutableStateOf(initialGame?.folderPath ?: "") }
     var iconUri by remember { mutableStateOf(initialGame?.iconUri) }
+    var hasAllFilesAccess by remember { mutableStateOf(StoragePathResolver.hasAllFilesAccess(context)) }
 
     val executablePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -76,10 +80,18 @@ fun AddGameDialog(
             } catch (_: SecurityException) {
                 // Algunos proveedores no soportan permisos persistentes
             }
-            val displayName = resolveDisplayName(context, uri) ?: uri.lastPathSegment ?: uri.toString()
-            executablePath = uri.toString()
-            executableDisplay = displayName
-            folderPath = deriveFolderPath(uri)
+            val resolved = StoragePathResolver.resolveDocumentUri(context, uri)
+            val displayName = if (resolved.isRealPosixPath) {
+                File(resolved.executablePath).name
+            } else {
+                resolveDisplayName(context, uri) ?: uri.lastPathSegment ?: uri.toString()
+            }
+
+            executablePath = resolved.executablePath
+            folderPath = resolved.folderPath
+            saveFolderPath = resolved.saveFolderPath
+            hasAllFilesAccess = StoragePathResolver.hasAllFilesAccess(context)
+
             if (title.isBlank()) {
                 title = displayName.substringBeforeLast(".")
             }
@@ -95,6 +107,8 @@ fun AddGameDialog(
     }
 
     val canSubmit = title.isNotBlank() && executablePath.isNotBlank()
+    val isRealPosix = executablePath.isNotBlank() && !executablePath.startsWith("content://")
+    val isProotAccessible = isRealPosix && hasAllFilesAccess && File(executablePath).exists()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -158,14 +172,81 @@ fun AddGameDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    if (executableDisplay.isNotBlank()) {
+                    if (executablePath.isNotBlank()) {
                         Text(
-                            text = executableDisplay,
+                            text = executablePath,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+
+                // Carpeta de guardados (opcional)
+                OutlinedTextField(
+                    value = saveFolderPath,
+                    onValueChange = { saveFolderPath = it },
+                    singleLine = true,
+                    label = { Text("Carpeta de guardados (opcional)") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                        focusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        cursorColor = MaterialTheme.colorScheme.primary
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                // Indicador de accesibilidad por PRoot y permiso de almacenamiento
+                if (executablePath.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = if (isProotAccessible) {
+                                Icons.Rounded.CheckCircle
+                            } else {
+                                Icons.Rounded.WarningAmber
+                            },
+                            contentDescription = null,
+                            tint = if (isProotAccessible) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = when {
+                                isProotAccessible -> "Ruta accesible para PRoot"
+                                !hasAllFilesAccess -> "Falta permiso \"Acceso a todos los archivos\""
+                                !isRealPosix -> "Ruta content:// (PRoot requiere ruta real)"
+                                else -> "El archivo no es accesible en esta ruta"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!hasAllFilesAccess) {
+                            TextButton(
+                                onClick = {
+                                    context.startActivity(StoragePathResolver.createAllFilesAccessIntent(context))
+                                }
+                            ) {
+                                Text(
+                                    text = "Conceder",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -224,6 +305,9 @@ fun AddGameDialog(
                         title = title.trim(),
                         executablePath = executablePath.trim(),
                         folderPath = folderPath.trim(),
+                        saveFolderPath = saveFolderPath.trim().ifBlank {
+                            StoragePathResolver.resolveDefaultSaveFolder(folderPath.trim())
+                        },
                         iconUri = iconUri,
                         engineType = initialGame?.engineType ?: "Unity",
                         lastPlayed = initialGame?.lastPlayed
@@ -264,10 +348,4 @@ private fun resolveDisplayName(context: Context, uri: Uri): String? {
     } catch (_: Exception) {
         null
     }
-}
-
-private fun deriveFolderPath(uri: Uri): String {
-    val raw = uri.lastPathSegment ?: return ""
-    val decoded = Uri.decode(raw)
-    return if (decoded.contains("/")) decoded.substringBeforeLast("/") else ""
 }

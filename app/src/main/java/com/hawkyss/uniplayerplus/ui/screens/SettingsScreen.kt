@@ -156,6 +156,7 @@ fun SettingsScreen(
     var unityBackend by remember { mutableStateOf(initialSettings.unityBackend) }
     var wineVersion by remember { mutableStateOf(initialSettings.wineVersion) }
     var fullscreenMode by remember { mutableStateOf(initialSettings.fullscreenMode) }
+    var saveInGameFolder by remember { mutableStateOf(initialSettings.saveInGameFolder) }
 
     // Estado local: Box64
     var box64Preset by remember { mutableStateOf(initialSettings.box64Preset) }
@@ -184,6 +185,7 @@ fun SettingsScreen(
         unityBackend = s.unityBackend
         wineVersion = s.wineVersion
         fullscreenMode = s.fullscreenMode
+        saveInGameFolder = s.saveInGameFolder
         box64Preset = s.box64Preset
         dynarecEnabled = s.dynarecEnabled
         graphicsDriver = s.graphicsDriver
@@ -205,6 +207,7 @@ fun SettingsScreen(
         unityBackend = unityBackend,
         wineVersion = wineVersion,
         fullscreenMode = fullscreenMode,
+        saveInGameFolder = saveInGameFolder,
         box64Preset = box64Preset,
         dynarecEnabled = dynarecEnabled,
         graphicsDriver = graphicsDriver,
@@ -436,6 +439,12 @@ fun SettingsScreen(
                         subtitle = if (fullscreenMode) "Modo pantalla completa" else "Modo ventana",
                         checked = fullscreenMode,
                         onCheckedChange = { fullscreenMode = it }
+                    )
+                    SettingsSwitchRow(
+                        title = "Guardar partidas en la carpeta del juego",
+                        subtitle = "Enlazar AppData/LocalLow del prefijo Wine hacia Saves/",
+                        checked = saveInGameFolder,
+                        onCheckedChange = { saveInGameFolder = it }
                     )
                 }
             }

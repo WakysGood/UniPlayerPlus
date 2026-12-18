@@ -17,5 +17,7 @@ data class RuntimePackage(
     val version: String,
     val installed: Boolean,
     val sizeMb: Float,
-    val localPath: String? = null
+    val localPath: String? = null,
+    val downloadUrl: String? = null,
+    val extractedPath: String? = null
 )

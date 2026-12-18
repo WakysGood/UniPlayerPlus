@@ -28,6 +28,7 @@ class GameRepository(private val context: Context) {
                             title = obj.optString("title"),
                             executablePath = obj.optString("executablePath"),
                             folderPath = obj.optString("folderPath"),
+                            saveFolderPath = obj.optString("saveFolderPath"),
                             iconUri = obj.optString("iconUri").takeIf { it.isNotBlank() && it != "null" },
                             engineType = obj.optString("engineType", "Unity").ifBlank { "Unity" },
                             lastPlayed = if (obj.has("lastPlayed") && !obj.isNull("lastPlayed")) {
@@ -52,6 +53,7 @@ class GameRepository(private val context: Context) {
                 put("title", game.title)
                 put("executablePath", game.executablePath)
                 put("folderPath", game.folderPath)
+                put("saveFolderPath", game.saveFolderPath)
                 put("iconUri", game.iconUri ?: JSONObject.NULL)
                 put("engineType", game.engineType)
                 put("lastPlayed", game.lastPlayed ?: JSONObject.NULL)

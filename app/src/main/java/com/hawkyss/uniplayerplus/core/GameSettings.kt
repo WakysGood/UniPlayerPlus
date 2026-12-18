@@ -14,6 +14,7 @@ data class GameSettings(
     val unityBackend: String = "Automático",
     val wineVersion: String = "Wine 9.20 (WoW64)",
     val fullscreenMode: Boolean = true,
+    val saveInGameFolder: Boolean = true,
     // Box64
     val box64Preset: String = "Equilibrado",
     val dynarecEnabled: Boolean = true,

@@ -90,6 +90,7 @@ fun GameSessionScreen(
     val state by sessionManager.state.collectAsState()
     val logs by sessionManager.logs.collectAsState()
     val launchSpec by sessionManager.launchSpec.collectAsState()
+    val containerStatus by sessionManager.containerStatus.collectAsState()
 
     var showTopOverlay by remember { mutableStateOf(true) }
     var showLogsPanel by remember { mutableStateOf(false) }
@@ -167,12 +168,12 @@ fun GameSessionScreen(
             return@Box
         }
 
-        // Aviso limpio si faltan runtimes
+        // Aviso limpio si falta el contenedor base (PRoot / rootfs) o runtimes
         if (state == SessionState.MISSING_RUNTIME && launchSpec != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .widthIn(max = 460.dp)
+                    .widthIn(max = 480.dp)
                     .padding(20.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
@@ -183,7 +184,7 @@ fun GameSessionScreen(
                     )
                     .padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.WarningAmber,
@@ -192,18 +193,28 @@ fun GameSessionScreen(
                     modifier = Modifier.size(32.dp)
                 )
                 Text(
-                    text = "Faltan paquetes de tiempo de ejecución",
+                    text = "Componentes internos faltantes",
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = MaterialTheme.colorScheme.onSurface
                 )
+                val missingContainer = containerStatus?.missingContainerComponents.orEmpty()
+                if (missingContainer.isNotEmpty()) {
+                    Text(
+                        text = "Contenedor base: ${missingContainer.joinToString(", ")}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 val missingNames = launchSpec!!.missingRuntimes.joinToString(", ") { it.displayName }
+                if (missingNames.isNotEmpty()) {
+                    Text(
+                        text = "Runtimes: $missingNames.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text(
-                    text = "Importa los siguientes runtimes antes de ejecutar \"${game.title}\": $missingNames.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = "El archivo launch_env.sh ya fue generado en el prefijo dedicado.",
+                    text = "El entorno es autónomo (sin apps externas). Se generó launch_env.sh en el prefijo dedicado.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

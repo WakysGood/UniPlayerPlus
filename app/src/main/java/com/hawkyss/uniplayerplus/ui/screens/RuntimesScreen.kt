@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,13 +22,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -37,6 +45,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -51,10 +60,9 @@ import androidx.compose.ui.unit.dp
 import com.hawkyss.uniplayerplus.runtime.RuntimeManager
 import com.hawkyss.uniplayerplus.runtime.RuntimePackage
 import com.hawkyss.uniplayerplus.runtime.RuntimeType
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
+import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,13 +75,44 @@ fun RuntimesScreen(
     val scope = rememberCoroutineScope()
 
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
-    var showTypePicker by remember { mutableStateOf(false) }
+    var showAddMenuDialog by remember { mutableStateOf(false) }
+    var showUrlDialog by remember { mutableStateOf(false) }
     var pendingImportType by remember { mutableStateOf<RuntimeType?>(null) }
+
+    var isBusy by remember { mutableStateOf(false) }
+    var busyStatus by remember { mutableStateOf("") }
+    var busyProgress by remember { mutableIntStateOf(-1) } // -1 = indeterminado
 
     fun showMessage(message: String) {
         scope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    fun startDownload(pkg: RuntimePackage) {
+        if (isBusy) return
+        isBusy = true
+        busyProgress = 0
+        busyStatus = "Descargando 0%..."
+        scope.launch {
+            val result = runtimeManager.downloadAndInstallRuntime(
+                pkg = pkg,
+                onProgress = { pct -> busyProgress = pct },
+                onStatus = { status -> busyStatus = status }
+            )
+            isBusy = false
+            busyProgress = -1
+            busyStatus = ""
+            result.fold(
+                onSuccess = { installed ->
+                    runtimes = runtimeManager.listRuntimes()
+                    showMessage("Instalado: ${installed.name} (${installed.type.displayName})")
+                },
+                onFailure = { err ->
+                    showMessage("Error: ${err.message ?: "falló la descarga o extracción"}")
+                }
+            )
         }
     }
 
@@ -83,16 +122,27 @@ fun RuntimesScreen(
         val type = pendingImportType
         pendingImportType = null
         if (uri != null && type != null) {
+            isBusy = true
+            busyProgress = -1
+            busyStatus = "Preparando importación..."
             scope.launch {
-                val imported = withContext(Dispatchers.IO) {
-                    runtimeManager.importRuntime(uri, type)
-                }
-                if (imported != null) {
-                    runtimes = runtimeManager.listRuntimes()
-                    showMessage("Importado: ${imported.name} (${type.displayName})")
-                } else {
-                    showMessage("No se pudo importar el paquete")
-                }
+                val result = runtimeManager.importRuntime(
+                    uri = uri,
+                    type = type,
+                    onStatus = { status -> busyStatus = status }
+                )
+                isBusy = false
+                busyProgress = -1
+                busyStatus = ""
+                result.fold(
+                    onSuccess = { imported ->
+                        runtimes = runtimeManager.listRuntimes()
+                        showMessage("Importado: ${imported.name} (${type.displayName})")
+                    },
+                    onFailure = { err ->
+                        showMessage("Error al importar: ${err.message ?: "formato inválido"}")
+                    }
+                )
             }
         }
     }
@@ -133,73 +183,141 @@ fun RuntimesScreen(
         },
         floatingActionButton = {
             FloatingActionButton(
-                onClick = { showTypePicker = true },
+                onClick = { if (!isBusy) showAddMenuDialog = true },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
-                    contentDescription = "Importar paquete"
+                    contentDescription = "Importar o descargar paquete"
                 )
             }
         }
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 12.dp,
-                bottom = 96.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(innerPadding)
         ) {
-            RuntimeType.entries.forEach { type ->
-                val itemsForType = grouped[type].orEmpty()
-                if (itemsForType.isNotEmpty()) {
-                    item(key = "header_${type.name}") {
-                        Text(
-                            text = type.displayName,
-                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onBackground,
-                            modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+            if (isBusy) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = busyStatus.ifBlank { "Procesando..." },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    if (busyProgress in 0..100) {
+                        LinearProgressIndicator(
+                            progress = { busyProgress / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     }
-                    items(itemsForType, key = { it.id }) { pkg ->
-                        RuntimeCard(
-                            pkg = pkg,
-                            onDelete = {
-                                runtimeManager.deleteRuntime(pkg)
-                                runtimes = runtimeManager.listRuntimes()
-                                showMessage("${pkg.name} eliminado")
-                            }
-                        )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 12.dp,
+                    bottom = 96.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                RuntimeType.entries.forEach { type ->
+                    val itemsForType = grouped[type].orEmpty()
+                    if (itemsForType.isNotEmpty()) {
+                        item(key = "header_${type.name}") {
+                            Text(
+                                text = type.displayName,
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                            )
+                        }
+                        items(itemsForType, key = { it.id }) { pkg ->
+                            RuntimeCard(
+                                pkg = pkg,
+                                isBusy = isBusy,
+                                onDownload = { startDownload(pkg) },
+                                onDelete = {
+                                    runtimeManager.deleteRuntime(pkg)
+                                    runtimes = runtimeManager.listRuntimes()
+                                    showMessage("${pkg.name} eliminado")
+                                }
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
-    if (showTypePicker) {
+    // Diálogo principal del botón +
+    if (showAddMenuDialog) {
         AlertDialog(
-            onDismissRequest = { showTypePicker = false },
+            onDismissRequest = { showAddMenuDialog = false },
             containerColor = MaterialTheme.colorScheme.surface,
             titleContentColor = MaterialTheme.colorScheme.onSurface,
             textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-            title = { Text("Importar paquete") },
+            title = { Text("Agregar paquete") },
             text = {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Selecciona el tipo de runtime (.tar.xz, .zip, .tzst):",
+                        text = "Descarga desde URL directa (.zip, .tar.gz, .tar.xz) o importa un archivo local:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.primary)
+                            .clickable {
+                                showAddMenuDialog = false
+                                showUrlDialog = true
+                            }
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Descargar desde URL",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                    }
                     Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Importar archivo local como:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                     RuntimeType.entries.forEach { type ->
                         Row(
                             modifier = Modifier
@@ -207,13 +325,20 @@ fun RuntimesScreen(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(MaterialTheme.colorScheme.surfaceVariant)
                                 .clickable {
-                                    showTypePicker = false
+                                    showAddMenuDialog = false
                                     pendingImportType = type
                                     packagePicker.launch(arrayOf("*/*"))
                                 }
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 14.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = type.displayName,
                                 style = MaterialTheme.typography.bodyMedium,
@@ -225,7 +350,7 @@ fun RuntimesScreen(
             },
             confirmButton = {},
             dismissButton = {
-                TextButton(onClick = { showTypePicker = false }) {
+                TextButton(onClick = { showAddMenuDialog = false }) {
                     Text(
                         text = "Cancelar",
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -234,11 +359,126 @@ fun RuntimesScreen(
             }
         )
     }
+
+    // Diálogo para pegar URL directa de GitHub Releases
+    if (showUrlDialog) {
+        DownloadFromUrlDialog(
+            onDismiss = { showUrlDialog = false },
+            onConfirm = { url, type ->
+                showUrlDialog = false
+                val fileName = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
+                val pkg = RuntimePackage(
+                    id = "url-${UUID.randomUUID()}",
+                    name = fileName.substringBeforeLast(".").ifBlank { type.displayName },
+                    type = type,
+                    version = "",
+                    installed = false,
+                    sizeMb = 0f,
+                    downloadUrl = url.trim()
+                )
+                startDownload(pkg)
+            }
+        )
+    }
+}
+
+@Composable
+private fun DownloadFromUrlDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String, RuntimeType) -> Unit
+) {
+    var urlText by remember { mutableStateOf("") }
+    var selectedType by remember { mutableStateOf(RuntimeType.WINE) }
+    val validUrl = urlText.trim().let { it.startsWith("https://") || it.startsWith("http://") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        title = { Text("Descargar desde URL") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it },
+                    singleLine = true,
+                    label = { Text("URL directa (.zip, .tar.gz, .tar.xz)") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                        focusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Tipo de runtime:",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    RuntimeType.entries.forEach { type ->
+                        val active = selectedType == type
+                        Text(
+                            text = type.displayName,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (active) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (active) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .clickable { selectedType = type }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(urlText.trim(), selectedType) },
+                enabled = validUrl,
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                Text("Descargar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Cancelar",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    )
 }
 
 @Composable
 private fun RuntimeCard(
     pkg: RuntimePackage,
+    isBusy: Boolean,
+    onDownload: () -> Unit,
     onDelete: () -> Unit
 ) {
     val sizeText = remember(pkg.sizeMb) {
@@ -281,11 +521,27 @@ private fun RuntimeCard(
             }
         }
         if (pkg.installed) {
-            IconButton(onClick = onDelete) {
+            IconButton(onClick = onDelete, enabled = !isBusy) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
                     contentDescription = "Eliminar runtime",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else if (!pkg.downloadUrl.isNullOrBlank()) {
+            Button(
+                onClick = onDownload,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                Text(
+                    text = "Descargar",
+                    style = MaterialTheme.typography.labelMedium
                 )
             }
         }

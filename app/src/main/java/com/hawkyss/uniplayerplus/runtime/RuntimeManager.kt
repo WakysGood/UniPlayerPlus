@@ -3,10 +3,20 @@ package com.hawkyss.uniplayerplus.runtime
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.apache.commons.compress.archivers.tar.TarArchiveEntry
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.json.JSONArray
 import org.json.JSONObject
+import org.tukaani.xz.XZInputStream
+import java.io.BufferedInputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.UUID
+import java.util.zip.GZIPInputStream
+import java.util.zip.ZipInputStream
 
 class RuntimeManager(private val context: Context) {
 
@@ -20,21 +30,24 @@ class RuntimeManager(private val context: Context) {
     }
 
     /**
-     * Devuelve los paquetes recomendados por defecto (marcando installed=true si ya existe su archivo)
-     * junto con cualquier paquete adicional importado manualmente por el usuario.
+     * Devuelve los paquetes recomendados por defecto (marcando installed=true si ya existe su archivo o carpeta extraída)
+     * junto con cualquier paquete adicional importado o descargado por el usuario.
      */
     fun listRuntimes(): List<RuntimePackage> {
-        val installedRecords = loadInstalledRecords()
-            .filter { record -> record.localPath != null && File(record.localPath).exists() }
+        val installedRecords = loadInstalledRecords().filter { record ->
+            val extractedOk = !record.extractedPath.isNullOrBlank() && File(record.extractedPath).exists()
+            val localOk = !record.localPath.isNullOrBlank() && File(record.localPath).exists()
+            extractedOk || localOk
+        }
 
-        // Sincronizar por si algún archivo se eliminó externamente
+        // Sincronizar por si algún archivo/carpeta se eliminó externamente
         saveInstalledRecords(installedRecords)
 
         val recommended = defaultRecommendedRuntimes().map { rec ->
             val match = installedRecords.firstOrNull {
                 it.type == rec.type && it.name.equals(rec.name, ignoreCase = true)
             }
-            if (match != null) match else rec
+            match?.copy(downloadUrl = rec.downloadUrl) ?: rec
         }
 
         val customInstalled = installedRecords.filter { inst ->
@@ -45,48 +58,263 @@ class RuntimeManager(private val context: Context) {
     }
 
     /**
-     * Importa un paquete local desde un Uri copiándolo a filesDir/runtimes/<tipo>/ sin descomprimir.
+     * Descarga un runtime en streaming desde pkg.downloadUrl hacia filesDir/runtimes/<tipo>/
+     * usando un archivo temporal .part que se renombra al completar.
      */
-    fun importRuntime(uri: Uri, type: RuntimeType): RuntimePackage? {
-        return try {
+    suspend fun downloadRuntime(
+        pkg: RuntimePackage,
+        onProgress: (Int) -> Unit
+    ): Result<File> = withContext(Dispatchers.IO) {
+        val urlString = pkg.downloadUrl?.trim().orEmpty()
+        if (urlString.isBlank() || (!urlString.startsWith("http://") && !urlString.startsWith("https://"))) {
+            return@withContext Result.failure(IllegalArgumentException("URL de descarga inválida."))
+        }
+
+        var partFile: File? = null
+        var connection: HttpURLConnection? = null
+        try {
+            val targetDir = folderFor(pkg.type)
+            val fileName = sanitizeFileName(extractFileNameFromUrl(urlString, pkg.type))
+            val finalFile = File(targetDir, fileName)
+            partFile = File(targetDir, "$fileName.part")
+            if (partFile.exists()) partFile.delete()
+
+            val url = URL(urlString)
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "UniPlayerPlus-Android")
+            }
+
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception("Error HTTP $code al descargar el paquete."))
+            }
+
+            val totalBytes = connection.contentLengthLong
+            var downloadedBytes = 0L
+            var lastReported = -1
+
+            connection.inputStream.use { input ->
+                partFile.outputStream().use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+                        if (totalBytes > 0L) {
+                            val pct = ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                            if (pct != lastReported) {
+                                lastReported = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (finalFile.exists()) finalFile.delete()
+            if (!partFile.renameTo(finalFile)) {
+                return@withContext Result.failure(Exception("No se pudo finalizar el archivo descargado."))
+            }
+            onProgress(100)
+            Result.success(finalFile)
+        } catch (e: Exception) {
+            partFile?.takeIf { it.exists() }?.delete()
+            Result.failure(e)
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    /**
+     * Extrae .zip, .tar.gz/.tgz o .tar.xz/.txz en filesDir/runtimes/<tipo>/<nombre>/
+     * con protección contra Zip Slip y preservación de permisos ejecutables.
+     */
+    suspend fun extractRuntime(
+        archiveFile: File,
+        type: RuntimeType,
+        onStatus: (String) -> Unit = {}
+    ): Result<File> = withContext(Dispatchers.IO) {
+        if (!archiveFile.exists()) {
+            return@withContext Result.failure(Exception("El archivo comprimido no existe."))
+        }
+
+        val lowerName = archiveFile.name.lowercase()
+        val folderName = sanitizeFileName(stripArchiveExtension(archiveFile.name)).ifBlank {
+            "${type.folderName}_${System.currentTimeMillis()}"
+        }
+        val destDir = File(folderFor(type), folderName)
+        if (destDir.exists()) {
+            destDir.deleteRecursively()
+        }
+        destDir.mkdirs()
+
+        val canonicalDestPath = destDir.canonicalPath + File.separator
+
+        try {
+            onStatus("Extrayendo ${archiveFile.name}...")
+            when {
+                lowerName.endsWith(".zip") -> {
+                    extractZip(archiveFile, destDir, canonicalDestPath)
+                }
+                lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz") -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        GZIPInputStream(raw).use { gz ->
+                            TarArchiveInputStream(gz).use { tar ->
+                                extractTar(tar, destDir, canonicalDestPath)
+                            }
+                        }
+                    }
+                }
+                lowerName.endsWith(".tar.xz") || lowerName.endsWith(".txz") -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        XZInputStream(raw).use { xz ->
+                            TarArchiveInputStream(xz).use { tar ->
+                                extractTar(tar, destDir, canonicalDestPath)
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    destDir.deleteRecursively()
+                    return@withContext Result.failure(
+                        Exception("Formato no soportado (${archiveFile.name}). Usa .zip, .tar.gz o .tar.xz.")
+                    )
+                }
+            }
+            Result.success(destDir)
+        } catch (e: Exception) {
+            destDir.deleteRecursively()
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Descarga, extrae y registra un paquete desde URL. Elimina el comprimido temporal si la extracción termina bien.
+     */
+    suspend fun downloadAndInstallRuntime(
+        pkg: RuntimePackage,
+        onProgress: (Int) -> Unit,
+        onStatus: (String) -> Unit
+    ): Result<RuntimePackage> = withContext(Dispatchers.IO) {
+        onStatus("Descargando 0%...")
+        val downloadResult = downloadRuntime(pkg) { pct ->
+            onProgress(pct)
+            onStatus("Descargando $pct%...")
+        }
+        val archiveFile = downloadResult.getOrElse { return@withContext Result.failure(it) }
+
+        val extractResult = extractRuntime(archiveFile, pkg.type, onStatus)
+        val extractedDir = extractResult.getOrElse { err ->
+            return@withContext Result.failure(err)
+        }
+
+        // Borrar archivo temporal solo si la extracción terminó bien
+        archiveFile.delete()
+
+        val sizeMb = calculateSizeMb(extractedDir)
+        val installed = pkg.copy(
+            id = if (pkg.id.startsWith("url-")) UUID.randomUUID().toString() else pkg.id,
+            name = pkg.name.ifBlank { extractedDir.name },
+            version = pkg.version.ifBlank { inferVersion(extractedDir.name) },
+            installed = true,
+            sizeMb = sizeMb,
+            localPath = null,
+            extractedPath = extractedDir.absolutePath
+        )
+
+        val updated = loadInstalledRecords().filterNot {
+            it.id == installed.id || it.extractedPath == installed.extractedPath
+        } + installed
+        saveInstalledRecords(updated)
+        Result.success(installed)
+    }
+
+    /**
+     * Importa un paquete local desde un Uri, lo copia a filesDir/runtimes/<tipo>/,
+     * lo extrae automáticamente y borra el archivo comprimido temporal solo si la extracción tuvo éxito.
+     */
+    suspend fun importRuntime(
+        uri: Uri,
+        type: RuntimeType,
+        onStatus: (String) -> Unit = {}
+    ): Result<RuntimePackage> = withContext(Dispatchers.IO) {
+        try {
             val fileName = sanitizeFileName(
                 resolveDisplayName(uri) ?: "${type.folderName}_${System.currentTimeMillis()}.tar.xz"
             )
             val targetDir = folderFor(type)
-            val targetFile = File(targetDir, fileName)
+            val archiveFile = File(targetDir, fileName)
 
+            onStatus("Copiando $fileName...")
             context.contentResolver.openInputStream(uri)?.use { input ->
-                targetFile.outputStream().use { output ->
+                archiveFile.outputStream().use { output ->
                     input.copyTo(output)
                 }
-            } ?: return null
+            } ?: return@withContext Result.failure(Exception("No se pudo abrir el archivo seleccionado."))
 
-            val sizeMb = targetFile.length() / (1024f * 1024f)
-            val version = inferVersion(fileName)
-            val pkg = RuntimePackage(
-                id = UUID.randomUUID().toString(),
-                name = fileName.substringBeforeLast(".").ifBlank { fileName },
-                type = type,
-                version = version,
-                installed = true,
-                sizeMb = sizeMb,
-                localPath = targetFile.absolutePath
-            )
+            val lower = fileName.lowercase()
+            val isSupportedArchive = lower.endsWith(".zip") ||
+                lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
+                lower.endsWith(".tar.xz") || lower.endsWith(".txz")
 
-            val updated = loadInstalledRecords().filterNot { it.localPath == pkg.localPath } + pkg
+            val pkg = if (isSupportedArchive) {
+                val extractResult = extractRuntime(archiveFile, type, onStatus)
+                val extractedDir = extractResult.getOrElse { err ->
+                    return@withContext Result.failure(err)
+                }
+                // Borrar archivo temporal solo si la extracción terminó bien
+                archiveFile.delete()
+                RuntimePackage(
+                    id = UUID.randomUUID().toString(),
+                    name = stripArchiveExtension(fileName).ifBlank { fileName },
+                    type = type,
+                    version = inferVersion(fileName),
+                    installed = true,
+                    sizeMb = calculateSizeMb(extractedDir),
+                    localPath = null,
+                    extractedPath = extractedDir.absolutePath
+                )
+            } else {
+                RuntimePackage(
+                    id = UUID.randomUUID().toString(),
+                    name = fileName.substringBeforeLast(".").ifBlank { fileName },
+                    type = type,
+                    version = inferVersion(fileName),
+                    installed = true,
+                    sizeMb = archiveFile.length() / (1024f * 1024f),
+                    localPath = archiveFile.absolutePath,
+                    extractedPath = null
+                )
+            }
+
+            val updated = loadInstalledRecords().filterNot {
+                (pkg.extractedPath != null && it.extractedPath == pkg.extractedPath) ||
+                    (pkg.localPath != null && it.localPath == pkg.localPath)
+            } + pkg
             saveInstalledRecords(updated)
-            pkg
-        } catch (_: Exception) {
-            null
+            Result.success(pkg)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
     fun deleteRuntime(pkg: RuntimePackage): Boolean {
         var deleted = false
+        pkg.extractedPath?.let { path ->
+            val dir = File(path)
+            if (dir.exists()) {
+                deleted = dir.deleteRecursively() || deleted
+            }
+        }
         pkg.localPath?.let { path ->
             val file = File(path)
             if (file.exists()) {
-                deleted = file.delete()
+                deleted = file.deleteRecursively() || deleted
             }
         }
         val updated = loadInstalledRecords().filterNot { it.id == pkg.id }
@@ -95,16 +323,14 @@ class RuntimeManager(private val context: Context) {
     }
 
     /**
-     * Elimina todos los paquetes de tiempo de ejecución en filesDir/runtimes/.
+     * Elimina todos los paquetes (comprimidos y carpetas extraídas) en filesDir/runtimes/.
      */
     fun clearAllRuntimes(): Int {
         var count = 0
         RuntimeType.entries.forEach { type ->
             val dir = folderFor(type)
-            dir.listFiles()?.forEach { file ->
-                if (file.isFile && file.delete()) {
-                    count++
-                } else if (file.isDirectory && file.deleteRecursively()) {
+            dir.listFiles()?.forEach { entry ->
+                if (entry.deleteRecursively()) {
                     count++
                 }
             }
@@ -113,6 +339,64 @@ class RuntimeManager(private val context: Context) {
         return count
     }
 
+    private fun extractZip(archiveFile: File, destDir: File, canonicalDestPath: String) {
+        ZipInputStream(BufferedInputStream(archiveFile.inputStream())).use { zip ->
+            var entry = zip.nextEntry
+            val buffer = ByteArray(16 * 1024)
+            while (entry != null) {
+                val outFile = File(destDir, entry.name)
+                if (!outFile.canonicalPath.startsWith(canonicalDestPath)) {
+                    throw SecurityException("Entrada ZIP inválida (Zip Slip): ${entry.name}")
+                }
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    outFile.outputStream().use { out ->
+                        var read: Int
+                        while (zip.read(buffer).also { read = it } != -1) {
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                zip.closeEntry()
+                entry = zip.nextEntry
+            }
+        }
+    }
+
+    private fun extractTar(tar: TarArchiveInputStream, destDir: File, canonicalDestPath: String) {
+        var entry: TarArchiveEntry? = tar.nextEntry
+        val buffer = ByteArray(16 * 1024)
+        while (entry != null) {
+            val outFile = File(destDir, entry.name)
+            if (!outFile.canonicalPath.startsWith(canonicalDestPath)) {
+                throw SecurityException("Entrada TAR inválida (Zip Slip): ${entry.name}")
+            }
+            if (entry.isDirectory) {
+                outFile.mkdirs()
+            } else if (!entry.isSymbolicLink && !entry.isLink) {
+                outFile.parentFile?.mkdirs()
+                outFile.outputStream().use { out ->
+                    var read: Int
+                    while (tar.read(buffer).also { read = it } != -1) {
+                        out.write(buffer, 0, read)
+                    }
+                }
+                if ((entry.mode and 0x49) != 0) {
+                    outFile.setExecutable(true, false)
+                }
+            }
+            entry = tar.nextEntry
+        }
+    }
+
+    /**
+     * Lista base de paquetes recomendados.
+     * Se deja downloadUrl = null hasta definir enlaces verificados de releases oficiales
+     * (Kron4ek/Wine-Builds, ptitSeb/box64, doitsujin/dxvk, K11MCH1/AdrenoToolsDrivers).
+     * El usuario puede pegar cualquier URL directa desde "Descargar desde URL".
+     */
     private fun defaultRecommendedRuntimes(): List<RuntimePackage> = listOf(
         RuntimePackage(
             id = "rec-wine-9.20",
@@ -120,7 +404,8 @@ class RuntimeManager(private val context: Context) {
             type = RuntimeType.WINE,
             version = "9.20",
             installed = false,
-            sizeMb = 185f
+            sizeMb = 185f,
+            downloadUrl = null
         ),
         RuntimePackage(
             id = "rec-box64-0.3.0",
@@ -128,7 +413,8 @@ class RuntimeManager(private val context: Context) {
             type = RuntimeType.BOX64,
             version = "0.3.0",
             installed = false,
-            sizeMb = 14f
+            sizeMb = 14f,
+            downloadUrl = null
         ),
         RuntimePackage(
             id = "rec-dxvk-2.4.1",
@@ -136,7 +422,8 @@ class RuntimeManager(private val context: Context) {
             type = RuntimeType.DXVK,
             version = "2.4.1",
             installed = false,
-            sizeMb = 28f
+            sizeMb = 28f,
+            downloadUrl = null
         ),
         RuntimePackage(
             id = "rec-turnip-24.2",
@@ -144,7 +431,8 @@ class RuntimeManager(private val context: Context) {
             type = RuntimeType.TURNIP,
             version = "24.2.0",
             installed = false,
-            sizeMb = 9f
+            sizeMb = 9f,
+            downloadUrl = null
         )
     )
 
@@ -166,7 +454,8 @@ class RuntimeManager(private val context: Context) {
                             version = o.optString("version", "local"),
                             installed = true,
                             sizeMb = o.optDouble("sizeMb", 0.0).toFloat(),
-                            localPath = o.optString("localPath").takeIf { it.isNotBlank() }
+                            localPath = o.optString("localPath").takeIf { it.isNotBlank() },
+                            extractedPath = o.optString("extractedPath").takeIf { it.isNotBlank() }
                         )
                     )
                 }
@@ -187,10 +476,34 @@ class RuntimeManager(private val context: Context) {
                     put("version", pkg.version)
                     put("sizeMb", pkg.sizeMb.toDouble())
                     put("localPath", pkg.localPath ?: "")
+                    put("extractedPath", pkg.extractedPath ?: "")
                 }
             )
         }
         prefs.edit().putString(KEY_INSTALLED, array.toString()).apply()
+    }
+
+    private fun calculateSizeMb(target: File): Float {
+        if (!target.exists()) return 0f
+        val bytes = target.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        return bytes / (1024f * 1024f)
+    }
+
+    private fun extractFileNameFromUrl(url: String, type: RuntimeType): String {
+        val pathPart = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
+        return pathPart.ifBlank { "${type.folderName}_${System.currentTimeMillis()}.tar.xz" }
+    }
+
+    private fun stripArchiveExtension(name: String): String {
+        val lower = name.lowercase()
+        return when {
+            lower.endsWith(".tar.xz") -> name.dropLast(7)
+            lower.endsWith(".tar.gz") -> name.dropLast(7)
+            lower.endsWith(".tgz") -> name.dropLast(4)
+            lower.endsWith(".txz") -> name.dropLast(4)
+            lower.endsWith(".zip") -> name.dropLast(4)
+            else -> name.substringBeforeLast(".")
+        }
     }
 
     private fun resolveDisplayName(uri: Uri): String? {

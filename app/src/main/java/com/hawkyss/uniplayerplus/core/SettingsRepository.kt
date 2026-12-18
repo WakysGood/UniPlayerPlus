@@ -63,6 +63,7 @@ class SettingsRepository(context: Context) {
             put("unityBackend", s.unityBackend)
             put("wineVersion", s.wineVersion)
             put("fullscreenMode", s.fullscreenMode)
+            put("saveInGameFolder", s.saveInGameFolder)
             put("box64Preset", s.box64Preset)
             put("dynarecEnabled", s.dynarecEnabled)
             put("graphicsDriver", s.graphicsDriver)
@@ -89,6 +90,7 @@ class SettingsRepository(context: Context) {
                 unityBackend = o.optString("unityBackend", d.unityBackend),
                 wineVersion = o.optString("wineVersion", d.wineVersion),
                 fullscreenMode = o.optBoolean("fullscreenMode", d.fullscreenMode),
+                saveInGameFolder = o.optBoolean("saveInGameFolder", d.saveInGameFolder),
                 box64Preset = o.optString("box64Preset", d.box64Preset),
                 dynarecEnabled = o.optBoolean("dynarecEnabled", d.dynarecEnabled),
                 graphicsDriver = o.optString("graphicsDriver", d.graphicsDriver),
