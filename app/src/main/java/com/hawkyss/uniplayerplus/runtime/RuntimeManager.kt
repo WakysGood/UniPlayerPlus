@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.github.luben.zstd.ZstdInputStream
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.json.JSONArray
@@ -49,6 +50,152 @@ class RuntimeManager(private val context: Context) {
         val deleted = dir.deleteRecursively()
         dir.mkdirs()
         return deleted
+    }
+
+    /**
+     * Comprueba si los archivos base de Winlator están empaquetados en assets/winlator/.
+     */
+    fun hasBundledBaseContainer(): Boolean {
+        return try {
+            context.assets.list(BUNDLED_WINLATOR_DIR)?.contains("rootfs.tzst") == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Extrae rootfs.tzst y rootfs_patches.tzst (si existe) desde assets/winlator/
+     * hacia filesDir/container/rootfs. También extrae container_pattern.tzst y pulseaudio.tzst
+     * en filesDir/container/ si están presentes.
+     */
+    suspend fun installBundledBaseContainer(
+        onStatus: (String) -> Unit = {}
+    ): Result<Float> = withContext(Dispatchers.IO) {
+        if (!hasBundledBaseContainer()) {
+            return@withContext Result.failure(
+                Exception("No se encontró assets/$BUNDLED_WINLATOR_DIR/rootfs.tzst en la aplicación.")
+            )
+        }
+
+        val containerDir = File(context.filesDir, "container").apply { mkdirs() }
+        val targetRootfs = File(containerDir, "rootfs")
+        val tempRootfs = File(context.cacheDir, "bundled_rootfs.tzst")
+        val tempPatches = File(context.cacheDir, "bundled_rootfs_patches.tzst")
+        val tempPulse = File(context.cacheDir, "bundled_pulseaudio.tzst")
+
+        try {
+            onStatus("Copiando contenedor base incluido (rootfs.tzst)...")
+            copyAssetToFile("$BUNDLED_WINLATOR_DIR/rootfs.tzst", tempRootfs)
+
+            val rootfsResult = extractRootfsFromArchive(tempRootfs, onStatus)
+            rootfsResult.getOrElse { return@withContext Result.failure(it) }
+
+            val canonicalDestDir = targetRootfs.canonicalPath
+            if (assetExists("$BUNDLED_WINLATOR_DIR/rootfs_patches.tzst")) {
+                onStatus("Aplicando parches del contenedor (rootfs_patches.tzst)...")
+                copyAssetToFile("$BUNDLED_WINLATOR_DIR/rootfs_patches.tzst", tempPatches)
+                extractArchiveInto(tempPatches, targetRootfs, canonicalDestDir)
+            }
+
+            if (assetExists("$BUNDLED_WINLATOR_DIR/pulseaudio.tzst")) {
+                onStatus("Preparando audio del contenedor (pulseaudio.tzst)...")
+                val pulseDir = File(containerDir, "pulseaudio").apply { mkdirs() }
+                copyAssetToFile("$BUNDLED_WINLATOR_DIR/pulseaudio.tzst", tempPulse)
+                extractArchiveInto(tempPulse, pulseDir, pulseDir.canonicalPath)
+            }
+
+            prefs.edit().putBoolean(KEY_BUNDLED_ROOTFS_INSTALLED, true).apply()
+            Result.success(calculateSizeMb(targetRootfs))
+        } catch (e: Exception) {
+            targetRootfs.deleteRecursively()
+            targetRootfs.mkdirs()
+            Result.failure(e)
+        } finally {
+            tempRootfs.takeIf { it.exists() }?.delete()
+            tempPatches.takeIf { it.exists() }?.delete()
+            tempPulse.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Copia un paquete incluido en assets/winlator/ a un archivo temporal, lo extrae y lo registra.
+     */
+    suspend fun installBundledRuntime(
+        pkg: RuntimePackage,
+        onStatus: (String) -> Unit = {}
+    ): Result<RuntimePackage> = withContext(Dispatchers.IO) {
+        val assetPath = pkg.bundledAssetPath?.takeIf { it.isNotBlank() }
+            ?: return@withContext Result.failure(IllegalArgumentException("Este paquete no está incluido en assets."))
+
+        val tempName = sanitizeFileName(assetPath.substringAfterLast("/"))
+        val tempFile = File(context.cacheDir, "bundled_$tempName")
+        try {
+            onStatus("Copiando ${pkg.name} incluido...")
+            copyAssetToFile(assetPath, tempFile)
+
+            val extractResult = extractRuntime(tempFile, pkg.type, onStatus)
+            val extractedDir = extractResult.getOrElse { return@withContext Result.failure(it) }
+
+            val sizeMb = calculateSizeMb(extractedDir)
+            val installed = pkg.copy(
+                installed = true,
+                sizeMb = sizeMb,
+                localPath = null,
+                extractedPath = extractedDir.absolutePath
+            )
+
+            val updated = loadInstalledRecords().filterNot {
+                it.id == installed.id || it.extractedPath == installed.extractedPath
+            } + installed
+            saveInstalledRecords(updated)
+            Result.success(installed)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            tempFile.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    private fun assetExists(assetPath: String): Boolean {
+        val parent = assetPath.substringBeforeLast("/", "")
+        val fileName = assetPath.substringAfterLast("/")
+        return try {
+            context.assets.list(parent)?.contains(fileName) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun copyAssetToFile(assetPath: String, destination: File) {
+        destination.parentFile?.mkdirs()
+        context.assets.open(assetPath).use { input ->
+            destination.outputStream().use { output ->
+                input.copyTo(output, bufferSize = 32 * 1024)
+                output.flush()
+            }
+        }
+    }
+
+    private fun getAssetSizeMb(assetPath: String): Float {
+        return try {
+            context.assets.openFd(assetPath).use { fd ->
+                fd.length / (1024f * 1024f)
+            }
+        } catch (_: Exception) {
+            try {
+                context.assets.open(assetPath).use { input ->
+                    var total = 0L
+                    val buf = ByteArray(16 * 1024)
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        total += read
+                    }
+                    total / (1024f * 1024f)
+                }
+            } catch (_: Exception) {
+                0f
+            }
+        }
     }
 
     /**
@@ -175,40 +322,13 @@ class RuntimeManager(private val context: Context) {
         val canonicalDestDir = targetRootfs.canonicalPath
         try {
             onStatus("Extrayendo rootfs (${archiveFile.name})...")
-            when (detectArchiveFormat(archiveFile)) {
-                ArchiveFormat.ZIP -> extractZip(archiveFile, targetRootfs, canonicalDestDir)
-                ArchiveFormat.TAR_GZ -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        GZIPInputStream(raw).use { gz ->
-                            TarArchiveInputStream(gz).use { tar ->
-                                extractTar(tar, targetRootfs, canonicalDestDir)
-                            }
-                        }
-                    }
-                }
-                ArchiveFormat.TAR_XZ -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        XZInputStream(raw).use { xz ->
-                            TarArchiveInputStream(xz).use { tar ->
-                                extractTar(tar, targetRootfs, canonicalDestDir)
-                            }
-                        }
-                    }
-                }
-                ArchiveFormat.TAR -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        TarArchiveInputStream(raw).use { tar ->
-                            extractTar(tar, targetRootfs, canonicalDestDir)
-                        }
-                    }
-                }
-                ArchiveFormat.UNKNOWN -> {
-                    targetRootfs.deleteRecursively()
-                    targetRootfs.mkdirs()
-                    return@withContext Result.failure(
-                        Exception("Formato de rootfs no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz o .tar.xz.")
-                    )
-                }
+            val format = extractArchiveInto(archiveFile, targetRootfs, canonicalDestDir)
+            if (format == ArchiveFormat.UNKNOWN) {
+                targetRootfs.deleteRecursively()
+                targetRootfs.mkdirs()
+                return@withContext Result.failure(
+                    Exception("Formato de rootfs no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz, .tar.xz o .tzst.")
+                )
             }
 
             // Si el archivo comprimido venía envuelto en una sola subcarpeta (ej. ubuntu-rootfs/bin), aplanar
@@ -263,15 +383,24 @@ class RuntimeManager(private val context: Context) {
             match?.copy(
                 downloadUrl = rec.downloadUrl,
                 githubRepo = rec.githubRepo,
-                assetFilter = rec.assetFilter
+                assetFilter = rec.assetFilter,
+                bundledAssetPath = rec.bundledAssetPath
             ) ?: rec
         }
 
-        val customInstalled = installedRecords.filter { inst ->
-            recommended.none { it.id == inst.id }
+        val bundled = bundledAssetRuntimes().map { pkg ->
+            val match = installedRecords.firstOrNull {
+                it.id == pkg.id || (it.type == pkg.type && it.name.equals(pkg.name, ignoreCase = true))
+            }
+            match?.copy(bundledAssetPath = pkg.bundledAssetPath) ?: pkg
         }
 
-        return recommended + customInstalled
+        val knownIds = (recommended + bundled).map { it.id }.toSet()
+        val customInstalled = installedRecords.filter { inst ->
+            inst.id !in knownIds
+        }
+
+        return bundled + recommended + customInstalled
     }
 
     /**
@@ -448,42 +577,12 @@ class RuntimeManager(private val context: Context) {
 
         try {
             onStatus("Extrayendo ${archiveFile.name}...")
-            val format = detectArchiveFormat(archiveFile)
-            when (format) {
-                ArchiveFormat.ZIP -> {
-                    extractZip(archiveFile, destDir, canonicalDestDir)
-                }
-                ArchiveFormat.TAR_GZ -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        GZIPInputStream(raw).use { gz ->
-                            TarArchiveInputStream(gz).use { tar ->
-                                extractTar(tar, destDir, canonicalDestDir)
-                            }
-                        }
-                    }
-                }
-                ArchiveFormat.TAR_XZ -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        XZInputStream(raw).use { xz ->
-                            TarArchiveInputStream(xz).use { tar ->
-                                extractTar(tar, destDir, canonicalDestDir)
-                            }
-                        }
-                    }
-                }
-                ArchiveFormat.TAR -> {
-                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
-                        TarArchiveInputStream(raw).use { tar ->
-                            extractTar(tar, destDir, canonicalDestDir)
-                        }
-                    }
-                }
-                ArchiveFormat.UNKNOWN -> {
-                    destDir.deleteRecursively()
-                    return@withContext Result.failure(
-                        Exception("Formato no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz o .tar.xz.")
-                    )
-                }
+            val format = extractArchiveInto(archiveFile, destDir, canonicalDestDir)
+            if (format == ArchiveFormat.UNKNOWN) {
+                destDir.deleteRecursively()
+                return@withContext Result.failure(
+                    Exception("Formato no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz, .tar.xz o .tzst.")
+                )
             }
             Result.success(destDir)
         } catch (e: Exception) {
@@ -691,8 +790,55 @@ class RuntimeManager(private val context: Context) {
         }
     }
 
+    private fun extractArchiveInto(
+        archiveFile: File,
+        destDir: File,
+        canonicalDestDir: String
+    ): ArchiveFormat {
+        val format = detectArchiveFormat(archiveFile)
+        when (format) {
+            ArchiveFormat.ZIP -> extractZip(archiveFile, destDir, canonicalDestDir)
+            ArchiveFormat.TAR_GZ -> {
+                BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                    GZIPInputStream(raw).use { gz ->
+                        TarArchiveInputStream(gz).use { tar ->
+                            extractTar(tar, destDir, canonicalDestDir)
+                        }
+                    }
+                }
+            }
+            ArchiveFormat.TAR_XZ -> {
+                BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                    XZInputStream(raw).use { xz ->
+                        TarArchiveInputStream(xz).use { tar ->
+                            extractTar(tar, destDir, canonicalDestDir)
+                        }
+                    }
+                }
+            }
+            ArchiveFormat.TAR_ZST -> {
+                BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                    ZstdInputStream(raw).use { zst ->
+                        TarArchiveInputStream(zst).use { tar ->
+                            extractTar(tar, destDir, canonicalDestDir)
+                        }
+                    }
+                }
+            }
+            ArchiveFormat.TAR -> {
+                BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                    TarArchiveInputStream(raw).use { tar ->
+                        extractTar(tar, destDir, canonicalDestDir)
+                    }
+                }
+            }
+            ArchiveFormat.UNKNOWN -> Unit
+        }
+        return format
+    }
+
     private enum class ArchiveFormat {
-        ZIP, TAR_GZ, TAR_XZ, TAR, UNKNOWN
+        ZIP, TAR_GZ, TAR_XZ, TAR_ZST, TAR, UNKNOWN
     }
 
     private fun detectArchiveFormat(file: File): ArchiveFormat {
@@ -700,6 +846,12 @@ class RuntimeManager(private val context: Context) {
         runCatching {
             val header = ByteArray(512)
             val bytesRead = file.inputStream().use { it.read(header) }
+            if (bytesRead >= 4 &&
+                header[0] == 0x28.toByte() && header[1] == 0xB5.toByte() &&
+                header[2] == 0x2F.toByte() && header[3] == 0xFD.toByte()
+            ) {
+                return ArchiveFormat.TAR_ZST
+            }
             if (bytesRead >= 2 && header[0] == 0x1F.toByte() && header[1] == 0x8B.toByte()) {
                 return ArchiveFormat.TAR_GZ
             }
@@ -729,11 +881,51 @@ class RuntimeManager(private val context: Context) {
         val lower = file.name.lowercase()
         return when {
             lower.endsWith(".zip") -> ArchiveFormat.ZIP
+            lower.endsWith(".tar.zst") || lower.endsWith(".tzst") || lower.endsWith(".zst") -> ArchiveFormat.TAR_ZST
             lower.endsWith(".tar.gz") || lower.endsWith(".tgz") -> ArchiveFormat.TAR_GZ
             lower.endsWith(".tar.xz") || lower.endsWith(".txz") -> ArchiveFormat.TAR_XZ
             lower.endsWith(".tar") -> ArchiveFormat.TAR
             else -> ArchiveFormat.UNKNOWN
         }
+    }
+
+    /**
+     * Escanea los paquetes incluidos en assets/winlator/{box64,dxwrapper,graphics_driver}/
+     * para registrarlos como disponibles en RuntimesScreen.
+     */
+    private fun bundledAssetRuntimes(): List<RuntimePackage> {
+        val mappings = listOf(
+            "box64" to RuntimeType.BOX64,
+            "dxwrapper" to RuntimeType.DXVK,
+            "graphics_driver" to RuntimeType.TURNIP
+        )
+        val result = mutableListOf<RuntimePackage>()
+        for ((subDir, type) in mappings) {
+            val assetDir = "$BUNDLED_WINLATOR_DIR/$subDir"
+            val entries = try {
+                context.assets.list(assetDir).orEmpty().sorted()
+            } catch (_: Exception) {
+                emptyArray<String>().toList()
+            }
+            for (name in entries) {
+                val lower = name.lowercase()
+                if (!lower.endsWith(".tzst") && !lower.endsWith(".tar.zst")) continue
+                val assetPath = "$assetDir/$name"
+                val displayName = stripArchiveExtension(name)
+                result.add(
+                    RuntimePackage(
+                        id = "bundled-$subDir-${sanitizeFileName(displayName)}",
+                        name = "$displayName (Incluido)",
+                        type = type,
+                        version = inferVersion(name),
+                        installed = false,
+                        sizeMb = getAssetSizeMb(assetPath),
+                        bundledAssetPath = assetPath
+                    )
+                )
+            }
+        }
+        return result
     }
 
     /**
@@ -844,6 +1036,7 @@ class RuntimeManager(private val context: Context) {
         val lower = name.lowercase()
         return lower.endsWith(".zip") ||
             lower.endsWith(".tar") ||
+            lower.endsWith(".tar.zst") || lower.endsWith(".tzst") || lower.endsWith(".zst") ||
             lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
             lower.endsWith(".tar.xz") || lower.endsWith(".txz")
     }
@@ -908,11 +1101,14 @@ class RuntimeManager(private val context: Context) {
     private fun stripArchiveExtension(name: String): String {
         val lower = name.lowercase()
         return when {
+            lower.endsWith(".tar.zst") -> name.dropLast(8)
             lower.endsWith(".tar.xz") -> name.dropLast(7)
             lower.endsWith(".tar.gz") -> name.dropLast(7)
+            lower.endsWith(".tzst") -> name.dropLast(5)
             lower.endsWith(".tar") -> name.dropLast(4)
             lower.endsWith(".tgz") -> name.dropLast(4)
             lower.endsWith(".txz") -> name.dropLast(4)
+            lower.endsWith(".zst") -> name.dropLast(4)
             lower.endsWith(".zip") -> name.dropLast(4)
             else -> name.substringBeforeLast(".")
         }
@@ -943,7 +1139,9 @@ class RuntimeManager(private val context: Context) {
     }
 
     companion object {
+        const val BUNDLED_WINLATOR_DIR = "winlator"
         private const val PREFS_NAME = "uniplayerplus_runtimes_prefs"
         private const val KEY_INSTALLED = "installed_runtimes_json"
+        private const val KEY_BUNDLED_ROOTFS_INSTALLED = "bundled_rootfs_installed"
     }
 }

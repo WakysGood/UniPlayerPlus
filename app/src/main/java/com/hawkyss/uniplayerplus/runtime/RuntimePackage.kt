@@ -21,5 +21,6 @@ data class RuntimePackage(
     val downloadUrl: String? = null,
     val extractedPath: String? = null,
     val githubRepo: String? = null,
-    val assetFilter: String? = null
+    val assetFilter: String? = null,
+    val bundledAssetPath: String? = null
 )

@@ -77,6 +77,7 @@ fun RuntimesScreen(
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
     var rootfsInstalled by remember { mutableStateOf(runtimeManager.isRootfsInstalled()) }
     var rootfsSizeMb by remember { mutableStateOf(runtimeManager.getRootfsSizeMb()) }
+    val hasBundledContainer = remember(runtimeManager) { runtimeManager.hasBundledBaseContainer() }
     var showAddMenuDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
     var showRootfsUrlDialog by remember { mutableStateOf(false) }
@@ -104,6 +105,29 @@ fun RuntimesScreen(
         if (isBusy) return
         isBusy = true
         scope.launch {
+            if (!pkg.bundledAssetPath.isNullOrBlank()) {
+                busyProgress = -1
+                busyStatus = "Instalando ${pkg.name}..."
+                val result = runtimeManager.installBundledRuntime(
+                    pkg = pkg,
+                    onStatus = { status -> busyStatus = status }
+                )
+                isBusy = false
+                busyProgress = -1
+                busyStatus = ""
+                result.fold(
+                    onSuccess = { installed ->
+                        runtimes = runtimeManager.listRuntimes()
+                        showMessage("Instalado: ${installed.name} (${installed.type.displayName})")
+                    },
+                    onFailure = { err ->
+                        val msg = err.message ?: "falló la extracción del paquete incluido"
+                        showMessage("Error: $msg")
+                    }
+                )
+                return@launch
+            }
+
             val targetPkg = if (pkg.downloadUrl.isNullOrBlank()) {
                 busyProgress = -1
                 busyStatus = "Buscando última versión..."
@@ -171,6 +195,30 @@ fun RuntimesScreen(
                     }
                 )
             }
+        }
+    }
+
+    fun startBundledRootfsInstall() {
+        if (isBusy) return
+        isBusy = true
+        busyProgress = -1
+        busyStatus = "Instalando contenedor base incluido..."
+        scope.launch {
+            val result = runtimeManager.installBundledBaseContainer(
+                onStatus = { status -> busyStatus = status }
+            )
+            isBusy = false
+            busyProgress = -1
+            busyStatus = ""
+            result.fold(
+                onSuccess = { sizeMb ->
+                    refreshRootfsStatus()
+                    showMessage("Contenedor base instalado (${String.format(Locale.US, "%.1f MB", sizeMb)})")
+                },
+                onFailure = { err ->
+                    showMessage("Error al instalar contenedor incluido: ${err.message ?: "falló la extracción"}")
+                }
+            )
         }
     }
 
@@ -335,7 +383,9 @@ fun RuntimesScreen(
                     RootfsCard(
                         installed = rootfsInstalled,
                         sizeMb = rootfsSizeMb,
+                        hasBundledContainer = hasBundledContainer,
                         isBusy = isBusy,
+                        onInstallBundled = { startBundledRootfsInstall() },
                         onImportLocal = { rootfsPicker.launch(arrayOf("*/*")) },
                         onDownloadUrl = { showRootfsUrlDialog = true },
                         onDelete = {
@@ -388,7 +438,7 @@ fun RuntimesScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Descarga desde URL directa (.zip, .tar.gz, .tar.xz) o importa un archivo local:",
+                        text = "Descarga desde URL directa (.zip, .tar.gz, .tar.xz, .tzst) o importa un archivo local:",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -531,6 +581,7 @@ fun RuntimesScreen(
                 val lowerFile = fileName.lowercase()
                 val isArchiveName = lowerFile.endsWith(".zip") ||
                     lowerFile.endsWith(".tar") ||
+                    lowerFile.endsWith(".tar.zst") || lowerFile.endsWith(".tzst") || lowerFile.endsWith(".zst") ||
                     lowerFile.endsWith(".tar.gz") || lowerFile.endsWith(".tgz") ||
                     lowerFile.endsWith(".tar.xz") || lowerFile.endsWith(".txz")
                 val pkg = RuntimePackage(
@@ -552,7 +603,9 @@ fun RuntimesScreen(
 private fun RootfsCard(
     installed: Boolean,
     sizeMb: Float,
+    hasBundledContainer: Boolean,
     isBusy: Boolean,
+    onInstallBundled: () -> Unit,
     onImportLocal: () -> Unit,
     onDownloadUrl: () -> Unit,
     onDelete: () -> Unit
@@ -612,6 +665,24 @@ private fun RootfsCard(
                 }
             }
         }
+        if (hasBundledContainer) {
+            Button(
+                onClick = onInstallBundled,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Instalar contenedor base incluido",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium)
+                )
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -622,8 +693,8 @@ private fun RootfsCard(
                 shape = RoundedCornerShape(50),
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
+                    containerColor = if (hasBundledContainer) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.primary,
+                    contentColor = if (hasBundledContainer) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onPrimary
                 )
             ) {
                 Text(
@@ -670,7 +741,7 @@ private fun RootfsFromUrlDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "Pega un enlace directo (.tar.xz, .tar.gz, .tar o .zip) para extraerlo en filesDir/container/rootfs:",
+                    text = "Pega un enlace directo (.tzst, .tar.xz, .tar.gz, .tar o .zip) para extraerlo en filesDir/container/rootfs:",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -741,7 +812,7 @@ private fun DownloadFromUrlDialog(
                     value = urlText,
                     onValueChange = { urlText = it },
                     singleLine = true,
-                    label = { Text("URL directa (.zip, .tar.gz, .tar.xz)") },
+                    label = { Text("URL directa (.zip, .tar.gz, .tar.xz, .tzst)") },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = MaterialTheme.colorScheme.primary,
                         unfocusedBorderColor = MaterialTheme.colorScheme.outline,
@@ -875,7 +946,7 @@ private fun RuntimeCard(
                 )
             ) {
                 Text(
-                    text = "Descargar",
+                    text = if (!pkg.bundledAssetPath.isNullOrBlank()) "Instalar" else "Descargar",
                     style = MaterialTheme.typography.labelMedium
                 )
             }

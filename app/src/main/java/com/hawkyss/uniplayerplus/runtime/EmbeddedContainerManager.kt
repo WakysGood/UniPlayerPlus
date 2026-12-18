@@ -49,6 +49,18 @@ class EmbeddedContainerManager(private val context: Context) {
         return null
     }
 
+    fun hasBundledBaseContainer(): Boolean = runtimeManager.hasBundledBaseContainer()
+
+    suspend fun ensureBundledContainerInstalled(
+        onStatus: (String) -> Unit = {}
+    ): Result<Float> {
+        val currentRootfs = rootfsDir
+        if (currentRootfs.exists() && currentRootfs.listFiles()?.isNotEmpty() == true) {
+            return Result.success(runtimeManager.getRootfsSizeMb())
+        }
+        return runtimeManager.installBundledBaseContainer(onStatus)
+    }
+
     fun checkEnvironment(): ContainerStatus {
         val prootFile = resolveProotBinary()
         val hasProot = prootFile != null

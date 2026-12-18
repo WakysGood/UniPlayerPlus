@@ -7,9 +7,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 
 enum class SessionState(val label: String) {
     IDLE("Inactivo"),
@@ -27,8 +29,31 @@ class GameSessionManager(context: Context) {
     private val containerManager = EmbeddedContainerManager(context)
     private val configBuilder = LaunchConfigBuilder(filesDir)
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val inputExecutor = Executors.newSingleThreadExecutor()
 
     private var activeProcess: Process? = null
+    private val inputPipeFile: File
+        get() = File(containerManager.tmpDir, "input.fifo")
+
+    suspend fun ensureBundledContainerIfNeeded(): Result<Float>? {
+        if (runtimeManager.isRootfsInstalled() || !containerManager.hasBundledBaseContainer()) {
+            return null
+        }
+        _state.value = SessionState.PREPARING
+        appendLog("Primer inicio detectado: extrayendo contenedor base incluido...")
+        val result = containerManager.ensureBundledContainerInstalled { status ->
+            appendLog(status)
+        }
+        result.fold(
+            onSuccess = { sizeMb ->
+                appendLog("Contenedor base extraído (${String.format(Locale.US, "%.1f MB", sizeMb)}).")
+            },
+            onFailure = { err ->
+                appendLog("ERROR al extraer contenedor base: ${err.message ?: "error desconocido"}")
+            }
+        )
+        return result
+    }
 
     private val _state = MutableStateFlow(SessionState.IDLE)
     val state: StateFlow<SessionState> = _state.asStateFlow()
@@ -123,6 +148,43 @@ class GameSessionManager(context: Context) {
 
     fun recordVirtualInput(action: String) {
         appendLog("INPUT -> $action")
+        dispatchInputCommand("ACTION $action")
+    }
+
+    fun sendPointerMove(normalizedX: Float, normalizedY: Float) {
+        val nx = String.format(Locale.US, "%.4f", normalizedX.coerceIn(0f, 1f))
+        val ny = String.format(Locale.US, "%.4f", normalizedY.coerceIn(0f, 1f))
+        dispatchInputCommand("MOVE $nx $ny")
+    }
+
+    fun sendMouseButton(button: String, pressed: Boolean, normalizedX: Float, normalizedY: Float) {
+        val nx = String.format(Locale.US, "%.4f", normalizedX.coerceIn(0f, 1f))
+        val ny = String.format(Locale.US, "%.4f", normalizedY.coerceIn(0f, 1f))
+        val phase = if (pressed) "DOWN" else "UP"
+        if (pressed) {
+            appendLog("MOUSE -> $button ($nx, $ny)")
+        }
+        dispatchInputCommand("BTN $button $phase $nx $ny")
+    }
+
+    fun sendKeyEvent(key: String, pressed: Boolean) {
+        val phase = if (pressed) "DOWN" else "UP"
+        appendLog("KEY -> $key $phase")
+        dispatchInputCommand("KEY $key $phase")
+    }
+
+    private fun dispatchInputCommand(command: String) {
+        inputExecutor.execute {
+            runCatching {
+                val pipe = inputPipeFile
+                if (pipe.exists()) {
+                    FileOutputStream(pipe, true).use { out ->
+                        out.write((command + "\n").toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                }
+            }
+        }
     }
 
     fun stopSession() {

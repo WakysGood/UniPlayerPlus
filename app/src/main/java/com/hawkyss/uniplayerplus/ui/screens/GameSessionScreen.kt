@@ -4,16 +4,20 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,11 +35,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -49,6 +57,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,10 +66,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -70,6 +85,8 @@ import com.hawkyss.uniplayerplus.runtime.GameSessionManager
 import com.hawkyss.uniplayerplus.runtime.SessionState
 import com.hawkyss.uniplayerplus.ui.theme.UniError
 import com.hawkyss.uniplayerplus.ui.theme.UniWarning
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 @Composable
 fun GameSessionScreen(
@@ -101,6 +118,24 @@ fun GameSessionScreen(
     var controlsVisible by remember(settings.touchControlsEnabled, settings.visualNovelMode) {
         mutableStateOf(settings.touchControlsEnabled || settings.visualNovelMode)
     }
+    var trackpadMode by remember { mutableStateOf(true) }
+    var ctrlHeld by remember { mutableStateOf(false) }
+    var cursorNormX by remember { mutableFloatStateOf(0.5f) }
+    var cursorNormY by remember { mutableFloatStateOf(0.5f) }
+    var clickPulseColor by remember { mutableStateOf<Color?>(null) }
+
+    val iconMenu = remember(context) { loadAssetIcon(context, "winlator/inputcontrols/icons/0.png") }
+    val iconSkip = remember(context) { loadAssetIcon(context, "winlator/inputcontrols/icons/6.png") }
+    val iconEnter = remember(context) { loadAssetIcon(context, "winlator/inputcontrols/icons/15.png") }
+    val iconRightClick = remember(context) { loadAssetIcon(context, "winlator/inputcontrols/icons/8.png") }
+    val iconLeftClick = remember(context) { loadAssetIcon(context, "winlator/inputcontrols/icons/7.png") }
+
+    LaunchedEffect(clickPulseColor) {
+        if (clickPulseColor != null) {
+            delay(180L)
+            clickPulseColor = null
+        }
+    }
 
     // Orientación horizontal durante la sesión y restauración al salir
     DisposableEffect(activity, settings.defaultLandscape) {
@@ -116,25 +151,24 @@ fun GameSessionScreen(
         }
     }
 
-    // Preparar sesión y actualizar última vez jugado
+    // Preparar sesión, extraer contenedor base incluido si hace falta y actualizar última vez jugado
     LaunchedEffect(game?.id) {
         if (game != null) {
             gameRepository.updateGame(game.copy(lastPlayed = System.currentTimeMillis()))
+            sessionManager.ensureBundledContainerIfNeeded()
             sessionManager.prepareSession(game, settings)
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null
-            ) {
-                showTopOverlay = !showTopOverlay
-            }
     ) {
+        val density = LocalDensity.current
+        val surfaceWidthPx = remember(maxWidth, density) { with(density) { maxWidth.toPx().coerceAtLeast(1f) } }
+        val surfaceHeightPx = remember(maxHeight, density) { with(density) { maxHeight.toPx().coerceAtLeast(1f) } }
+
         // Superficie central lista para acoplar salida X11 / Vulkan
         AndroidView(
             factory = { ctx ->
@@ -144,6 +178,104 @@ fun GameSessionScreen(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Panel táctil / ratón interactivo
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(trackpadMode, surfaceWidthPx, surfaceHeightPx) {
+                    detectTapGestures(
+                        onTap = { offset ->
+                            if (!trackpadMode) {
+                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
+                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                            }
+                            clickPulseColor = Color.White
+                            sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                        },
+                        onDoubleTap = { offset ->
+                            if (!trackpadMode) {
+                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
+                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                            }
+                            clickPulseColor = Color(0xFF4CAF50)
+                            sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                        },
+                        onLongPress = { offset ->
+                            if (!trackpadMode) {
+                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
+                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                            }
+                            clickPulseColor = Color(0xFFFFB74D)
+                            sessionManager.sendMouseButton("RIGHT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("RIGHT_CLICK", false, cursorNormX, cursorNormY)
+                        }
+                    )
+                }
+                .pointerInput(trackpadMode, surfaceWidthPx, surfaceHeightPx) {
+                    detectDragGestures(
+                        onDragStart = { startOffset ->
+                            if (!trackpadMode) {
+                                cursorNormX = (startOffset.x / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (startOffset.y / surfaceHeightPx).coerceIn(0f, 1f)
+                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                                sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
+                            }
+                        },
+                        onDragEnd = {
+                            if (!trackpadMode) {
+                                sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                            }
+                        },
+                        onDragCancel = {
+                            if (!trackpadMode) {
+                                sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                            }
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            if (trackpadMode) {
+                                cursorNormX = (cursorNormX + (dragAmount.x * 1.25f) / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (cursorNormY + (dragAmount.y * 1.25f) / surfaceHeightPx).coerceIn(0f, 1f)
+                            } else {
+                                cursorNormX = (change.position.x / surfaceWidthPx).coerceIn(0f, 1f)
+                                cursorNormY = (change.position.y / surfaceHeightPx).coerceIn(0f, 1f)
+                            }
+                            sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                        }
+                    )
+                }
+        )
+
+        // Cursor visual en modo ratón / táctil
+        if (controlsVisible || trackpadMode) {
+            val cursorSizePx = with(density) { 18.dp.toPx() }
+            val cursorColor = clickPulseColor ?: Color.White
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            x = (cursorNormX * surfaceWidthPx - cursorSizePx / 2f).roundToInt(),
+                            y = (cursorNormY * surfaceHeightPx - cursorSizePx / 2f).roundToInt()
+                        )
+                    }
+                    .size(if (clickPulseColor != null) 22.dp else 18.dp)
+                    .clip(CircleShape)
+                    .background(cursorColor.copy(alpha = if (clickPulseColor != null) 0.55f else 0.25f))
+                    .border(
+                        width = 1.5.dp,
+                        color = cursorColor.copy(alpha = 0.9f),
+                        shape = CircleShape
+                    )
+            )
+        }
 
         // Estado si el juego no existe en el repositorio
         if (game == null) {
@@ -169,7 +301,7 @@ fun GameSessionScreen(
                     Text("Volver")
                 }
             }
-            return@Box
+            return@BoxWithConstraints
         }
 
         // Aviso limpio si falta el contenedor base (PRoot / rootfs) o runtimes
@@ -307,6 +439,18 @@ fun GameSessionScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    OverlayActionChip(
+                        label = if (trackpadMode) "Ratón" else "Táctil",
+                        icon = {
+                            Icon(
+                                imageVector = if (trackpadMode) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        onClick = { trackpadMode = !trackpadMode }
+                    )
                     IconButton(onClick = { controlsVisible = !controlsVisible }) {
                         Icon(
                             imageVector = if (controlsVisible) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
@@ -345,7 +489,7 @@ fun GameSessionScreen(
             }
         }
 
-        // Controles táctiles superpuestos
+        // Controles táctiles superpuestos con iconos extraídos de Winlator
         if (controlsVisible) {
             Row(
                 modifier = Modifier
@@ -356,25 +500,52 @@ fun GameSessionScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.Bottom
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VirtualControlButton(
-                        label = "Menú (ESC)",
-                        onClick = { sessionManager.recordVirtualInput("ESC") }
+                        label = "ESC",
+                        iconBitmap = iconMenu,
+                        onClick = {
+                            sessionManager.sendKeyEvent("ESC", true)
+                            sessionManager.sendKeyEvent("ESC", false)
+                        }
                     )
                     VirtualControlButton(
-                        label = "Skip (Ctrl)",
-                        onClick = { sessionManager.recordVirtualInput("CTRL") }
+                        label = if (ctrlHeld) "CTRL ON" else "CTRL",
+                        iconBitmap = iconSkip,
+                        highlighted = ctrlHeld,
+                        onClick = {
+                            ctrlHeld = !ctrlHeld
+                            sessionManager.sendKeyEvent("CTRL", ctrlHeld)
+                        }
+                    )
+                    VirtualControlButton(
+                        label = "ENTER",
+                        iconBitmap = iconEnter,
+                        onClick = {
+                            sessionManager.sendKeyEvent("ENTER", true)
+                            sessionManager.sendKeyEvent("ENTER", false)
+                        }
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     VirtualControlButton(
-                        label = "Atrás / Clic Der",
-                        onClick = { sessionManager.recordVirtualInput("RIGHT_CLICK") }
+                        label = "Clic Der",
+                        iconBitmap = iconRightClick,
+                        onClick = {
+                            clickPulseColor = Color(0xFFFFB74D)
+                            sessionManager.sendMouseButton("RIGHT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("RIGHT_CLICK", false, cursorNormX, cursorNormY)
+                        }
                     )
                     VirtualControlButton(
-                        label = "Clic / Avanzar",
+                        label = "Clic Izq",
+                        iconBitmap = iconLeftClick,
                         highlighted = true,
-                        onClick = { sessionManager.recordVirtualInput("LEFT_CLICK") }
+                        onClick = {
+                            clickPulseColor = Color.White
+                            sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
+                            sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
+                        }
                     )
                 }
             }
@@ -515,6 +686,7 @@ private fun OverlayActionChip(
 @Composable
 private fun VirtualControlButton(
     label: String,
+    iconBitmap: ImageBitmap? = null,
     highlighted: Boolean = false,
     onClick: () -> Unit
 ) {
@@ -523,7 +695,7 @@ private fun VirtualControlButton(
     } else {
         MaterialTheme.colorScheme.surface
     }
-    Box(
+    Row(
         modifier = Modifier
             .clip(RoundedCornerShape(50))
             .background(bg)
@@ -533,14 +705,33 @@ private fun VirtualControlButton(
                 shape = RoundedCornerShape(50)
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        if (iconBitmap != null) {
+            Image(
+                bitmap = iconBitmap,
+                contentDescription = label,
+                colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onPrimary),
+                modifier = Modifier.size(16.dp)
+            )
+        }
         Text(
             text = label,
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
             color = MaterialTheme.colorScheme.onPrimary,
             maxLines = 1
         )
+    }
+}
+
+private fun loadAssetIcon(context: Context, assetPath: String): ImageBitmap? {
+    return try {
+        context.assets.open(assetPath).use { input ->
+            BitmapFactory.decodeStream(input)?.asImageBitmap()
+        }
+    } catch (_: Exception) {
+        null
     }
 }
