@@ -12,8 +12,10 @@ import com.hawkyss.uniplayerplus.ui.screens.GameSessionScreen
 import com.hawkyss.uniplayerplus.ui.screens.HomeScreen
 import com.hawkyss.uniplayerplus.ui.screens.RuntimesScreen
 import com.hawkyss.uniplayerplus.ui.screens.SettingsScreen
+import com.hawkyss.uniplayerplus.ui.screens.SplashScreen
 
 object Routes {
+    const val SPLASH = "splash"
     const val HOME = "home"
     const val SETTINGS_PATTERN = "settings?gameId={gameId}"
     const val RUNTIMES = "runtimes"
@@ -38,8 +40,18 @@ fun AppNavHost(
 ) {
     NavHost(
         navController = navController,
-        startDestination = Routes.HOME
+        startDestination = Routes.SPLASH
     ) {
+        composable(Routes.SPLASH) {
+            SplashScreen(
+                onContinueToHome = {
+                    navController.navigate(Routes.HOME) {
+                        popUpTo(Routes.SPLASH) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                }
+            )
+        }
         composable(Routes.HOME) {
             HomeScreen(
                 onNavigateToSettings = { gameId ->

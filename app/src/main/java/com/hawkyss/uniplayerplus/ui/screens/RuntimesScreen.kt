@@ -77,7 +77,9 @@ fun RuntimesScreen(
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
     var showAddMenuDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
+    var urlDialogInitialType by remember { mutableStateOf(RuntimeType.WINE) }
     var pendingImportType by remember { mutableStateOf<RuntimeType?>(null) }
+    var downloadErrorDialog by remember { mutableStateOf<Pair<RuntimeType, String>?>(null) }
 
     var isBusy by remember { mutableStateOf(false) }
     var busyStatus by remember { mutableStateOf("") }
@@ -93,11 +95,29 @@ fun RuntimesScreen(
     fun startDownload(pkg: RuntimePackage) {
         if (isBusy) return
         isBusy = true
-        busyProgress = 0
-        busyStatus = "Descargando 0%..."
         scope.launch {
+            val targetPkg = if (pkg.downloadUrl.isNullOrBlank()) {
+                busyProgress = -1
+                busyStatus = "Buscando última versión..."
+                val resolved = runtimeManager.resolveLatestReleaseUrl(pkg)
+                val url = resolved.getOrElse { err ->
+                    isBusy = false
+                    busyProgress = -1
+                    busyStatus = ""
+                    val msg = err.message ?: "No se pudo encontrar la última versión."
+                    downloadErrorDialog = pkg.type to msg
+                    showMessage("Error: $msg")
+                    return@launch
+                }
+                pkg.copy(downloadUrl = url)
+            } else {
+                pkg
+            }
+
+            busyProgress = 0
+            busyStatus = "Descargando 0%..."
             val result = runtimeManager.downloadAndInstallRuntime(
-                pkg = pkg,
+                pkg = targetPkg,
                 onProgress = { pct -> busyProgress = pct },
                 onStatus = { status -> busyStatus = status }
             )
@@ -110,7 +130,9 @@ fun RuntimesScreen(
                     showMessage("Instalado: ${installed.name} (${installed.type.displayName})")
                 },
                 onFailure = { err ->
-                    showMessage("Error: ${err.message ?: "falló la descarga o extracción"}")
+                    val msg = err.message ?: "falló la descarga o extracción"
+                    downloadErrorDialog = pkg.type to msg
+                    showMessage("Error: $msg")
                 }
             )
         }
@@ -294,6 +316,7 @@ fun RuntimesScreen(
                             .background(MaterialTheme.colorScheme.primary)
                             .clickable {
                                 showAddMenuDialog = false
+                                urlDialogInitialType = RuntimeType.WINE
                                 showUrlDialog = true
                             }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -360,9 +383,52 @@ fun RuntimesScreen(
         )
     }
 
+    // Diálogo de error con acceso rápido a URL manual
+    downloadErrorDialog?.let { (failedType, errorMessage) ->
+        AlertDialog(
+            onDismissRequest = { downloadErrorDialog = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("No se pudo descargar") },
+            text = {
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        downloadErrorDialog = null
+                        urlDialogInitialType = failedType
+                        showUrlDialog = true
+                    },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Text("Pegar URL manual")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { downloadErrorDialog = null }) {
+                    Text(
+                        text = "Cerrar",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        )
+    }
+
     // Diálogo para pegar URL directa de GitHub Releases
     if (showUrlDialog) {
         DownloadFromUrlDialog(
+            initialType = urlDialogInitialType,
             onDismiss = { showUrlDialog = false },
             onConfirm = { url, type ->
                 showUrlDialog = false
@@ -384,11 +450,12 @@ fun RuntimesScreen(
 
 @Composable
 private fun DownloadFromUrlDialog(
+    initialType: RuntimeType = RuntimeType.WINE,
     onDismiss: () -> Unit,
     onConfirm: (String, RuntimeType) -> Unit
 ) {
     var urlText by remember { mutableStateOf("") }
-    var selectedType by remember { mutableStateOf(RuntimeType.WINE) }
+    var selectedType by remember(initialType) { mutableStateOf(initialType) }
     val validUrl = urlText.trim().let { it.startsWith("https://") || it.startsWith("http://") }
 
     AlertDialog(
@@ -528,7 +595,7 @@ private fun RuntimeCard(
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-        } else if (!pkg.downloadUrl.isNullOrBlank()) {
+        } else {
             Button(
                 onClick = onDownload,
                 enabled = !isBusy,

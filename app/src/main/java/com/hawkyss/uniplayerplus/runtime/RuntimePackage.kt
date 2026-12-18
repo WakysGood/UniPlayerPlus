@@ -19,5 +19,7 @@ data class RuntimePackage(
     val sizeMb: Float,
     val localPath: String? = null,
     val downloadUrl: String? = null,
-    val extractedPath: String? = null
+    val extractedPath: String? = null,
+    val githubRepo: String? = null,
+    val assetFilter: String? = null
 )

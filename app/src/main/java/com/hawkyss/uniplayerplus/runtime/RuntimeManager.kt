@@ -47,7 +47,11 @@ class RuntimeManager(private val context: Context) {
             val match = installedRecords.firstOrNull {
                 it.type == rec.type && it.name.equals(rec.name, ignoreCase = true)
             }
-            match?.copy(downloadUrl = rec.downloadUrl) ?: rec
+            match?.copy(
+                downloadUrl = rec.downloadUrl,
+                githubRepo = rec.githubRepo,
+                assetFilter = rec.assetFilter
+            ) ?: rec
         }
 
         val customInstalled = installedRecords.filter { inst ->
@@ -55,6 +59,66 @@ class RuntimeManager(private val context: Context) {
         }
 
         return recommended + customInstalled
+    }
+
+    /**
+     * Consulta la última release oficial en GitHub y devuelve el browser_download_url
+     * del primer asset cuyo nombre coincida con pkg.assetFilter.
+     */
+    suspend fun resolveLatestReleaseUrl(pkg: RuntimePackage): Result<String> = withContext(Dispatchers.IO) {
+        val repo = pkg.githubRepo?.trim().orEmpty()
+        if (repo.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Este paquete no tiene repositorio de GitHub configurado.")
+            )
+        }
+        val filter = pkg.assetFilter?.trim().orEmpty()
+        var connection: HttpURLConnection? = null
+        try {
+            val apiUrl = URL("https://api.github.com/repos/$repo/releases/latest")
+            connection = (apiUrl.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                requestMethod = "GET"
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "UniPlayerPlus-Android")
+            }
+
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                val detail = if (code == 403) "límite de peticiones de GitHub alcanzado" else "HTTP $code"
+                return@withContext Result.failure(
+                    Exception("No se pudo consultar $repo ($detail).")
+                )
+            }
+
+            val body = connection.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(body)
+            val assets = json.optJSONArray("assets")
+                ?: return@withContext Result.failure(
+                    Exception("La última release de $repo no contiene archivos descargables.")
+                )
+
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name")
+                val downloadUrl = asset.optString("browser_download_url")
+                if (downloadUrl.isBlank()) continue
+                val matches = if (filter.isBlank()) true else name.contains(filter, ignoreCase = true)
+                if (matches) {
+                    return@withContext Result.success(downloadUrl)
+                }
+            }
+
+            Result.failure(
+                Exception("No se encontró un archivo que coincida con \"$filter\" en la última release de $repo.")
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     /**
@@ -392,10 +456,8 @@ class RuntimeManager(private val context: Context) {
     }
 
     /**
-     * Lista base de paquetes recomendados.
-     * Se deja downloadUrl = null hasta definir enlaces verificados de releases oficiales
-     * (Kron4ek/Wine-Builds, ptitSeb/box64, doitsujin/dxvk, K11MCH1/AdrenoToolsDrivers).
-     * El usuario puede pegar cualquier URL directa desde "Descargar desde URL".
+     * Lista base de paquetes recomendados vinculados a sus repositorios oficiales de GitHub Releases.
+     * Si downloadUrl es null, RuntimesScreen resuelve la última versión usando resolveLatestReleaseUrl().
      */
     private fun defaultRecommendedRuntimes(): List<RuntimePackage> = listOf(
         RuntimePackage(
@@ -405,7 +467,9 @@ class RuntimeManager(private val context: Context) {
             version = "9.20",
             installed = false,
             sizeMb = 185f,
-            downloadUrl = null
+            downloadUrl = null,
+            githubRepo = "Kron4ek/Wine-Builds",
+            assetFilter = "amd64-wow64.tar.xz"
         ),
         RuntimePackage(
             id = "rec-box64-0.3.0",
@@ -414,7 +478,9 @@ class RuntimeManager(private val context: Context) {
             version = "0.3.0",
             installed = false,
             sizeMb = 14f,
-            downloadUrl = null
+            downloadUrl = null,
+            githubRepo = "ptitSeb/box64",
+            assetFilter = "box64"
         ),
         RuntimePackage(
             id = "rec-dxvk-2.4.1",
@@ -423,7 +489,9 @@ class RuntimeManager(private val context: Context) {
             version = "2.4.1",
             installed = false,
             sizeMb = 28f,
-            downloadUrl = null
+            downloadUrl = null,
+            githubRepo = "doitsujin/dxvk",
+            assetFilter = ".tar.gz"
         ),
         RuntimePackage(
             id = "rec-turnip-24.2",
@@ -432,7 +500,9 @@ class RuntimeManager(private val context: Context) {
             version = "24.2.0",
             installed = false,
             sizeMb = 9f,
-            downloadUrl = null
+            downloadUrl = null,
+            githubRepo = "K11MCH1/AdrenoToolsDrivers",
+            assetFilter = ".zip"
         )
     )
 

@@ -35,14 +35,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.hawkyss.uniplayerplus.core.GameIconExtractor
 import com.hawkyss.uniplayerplus.core.GameItem
 import com.hawkyss.uniplayerplus.core.StoragePathResolver
+import kotlinx.coroutines.launch
 import java.io.File
 import java.util.UUID
 
@@ -53,6 +56,7 @@ fun AddGameDialog(
     onConfirm: (GameItem) -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val isEditing = initialGame != null
 
     var title by remember { mutableStateOf(initialGame?.title ?: "") }
@@ -94,6 +98,20 @@ fun AddGameDialog(
 
             if (title.isBlank()) {
                 title = displayName.substringBeforeLast(".")
+            }
+
+            // Si el usuario no eligió ícono manualmente, intentar extraerlo automáticamente del juego/.exe
+            if (iconUri.isNullOrBlank()) {
+                scope.launch {
+                    val autoIcon = GameIconExtractor.extractAndSaveIcon(
+                        context = context,
+                        executablePath = resolved.executablePath,
+                        folderPath = resolved.folderPath
+                    )
+                    if (autoIcon != null && iconUri.isNullOrBlank()) {
+                        iconUri = autoIcon
+                    }
+                }
             }
         }
     }

@@ -12,14 +12,14 @@ class GameRepository(private val context: Context) {
 
     fun loadGames(): List<GameItem> {
         if (!prefs.contains(KEY_GAMES)) {
-            saveGames(sampleGames)
-            return sampleGames
+            saveGames(emptyList())
+            return emptyList()
         }
 
         val rawJson = prefs.getString(KEY_GAMES, "[]") ?: "[]"
         return try {
             val array = JSONArray(rawJson)
-            buildList(array.length()) {
+            val parsed = buildList(array.length()) {
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
                     add(
@@ -40,6 +40,14 @@ class GameRepository(private val context: Context) {
                     )
                 }
             }
+            val cleaned = parsed.filterNot {
+                it.id in LEGACY_SAMPLE_IDS &&
+                    it.executablePath.startsWith("/storage/emulated/0/UniPlayerPlus/Games/")
+            }
+            if (cleaned.size != parsed.size) {
+                saveGames(cleaned)
+            }
+            cleaned
         } catch (_: Exception) {
             emptyList()
         }
@@ -109,5 +117,6 @@ class GameRepository(private val context: Context) {
     companion object {
         private const val PREFS_NAME = "uniplayerplus_games_prefs"
         private const val KEY_GAMES = "games_json"
+        private val LEGACY_SAMPLE_IDS = setOf("sample-1", "sample-2", "sample-3")
     }
 }

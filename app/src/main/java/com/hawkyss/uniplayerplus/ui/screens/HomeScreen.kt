@@ -44,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.hawkyss.uniplayerplus.core.GameIconExtractor
 import com.hawkyss.uniplayerplus.core.GameItem
 import com.hawkyss.uniplayerplus.core.GameRepository
 import kotlinx.coroutines.launch
@@ -87,6 +89,42 @@ fun HomeScreen(
 
     var games by remember { mutableStateOf(repository.loadGames()) }
     var isGridView by remember { mutableStateOf(true) }
+
+    // Extraer automáticamente íconos faltantes para juegos con ruta real
+    LaunchedEffect(games.size) {
+        val candidates = games.filter {
+            it.iconUri.isNullOrBlank() &&
+                it.executablePath.isNotBlank() &&
+                !it.executablePath.startsWith("content://")
+        }
+        if (candidates.isEmpty()) return@LaunchedEffect
+
+        var changed = false
+        val updated = games.map { game ->
+            if (game.iconUri.isNullOrBlank() &&
+                game.executablePath.isNotBlank() &&
+                !game.executablePath.startsWith("content://")
+            ) {
+                val extracted = GameIconExtractor.extractAndSaveIcon(
+                    context = context,
+                    executablePath = game.executablePath,
+                    folderPath = game.folderPath
+                )
+                if (extracted != null) {
+                    changed = true
+                    game.copy(iconUri = extracted)
+                } else {
+                    game
+                }
+            } else {
+                game
+            }
+        }
+        if (changed) {
+            repository.saveGames(updated)
+            games = updated
+        }
+    }
     var sortOrder by remember { mutableStateOf(GameSortOrder.NAME_ASC) }
 
     var sortMenuExpanded by remember { mutableStateOf(false) }
