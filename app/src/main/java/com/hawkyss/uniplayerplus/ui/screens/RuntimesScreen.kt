@@ -433,9 +433,13 @@ fun RuntimesScreen(
             onConfirm = { url, type ->
                 showUrlDialog = false
                 val fileName = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
+                val lowerFile = fileName.lowercase()
+                val isArchiveName = lowerFile.endsWith(".zip") ||
+                    lowerFile.endsWith(".tar.gz") || lowerFile.endsWith(".tgz") ||
+                    lowerFile.endsWith(".tar.xz") || lowerFile.endsWith(".txz")
                 val pkg = RuntimePackage(
                     id = "url-${UUID.randomUUID()}",
-                    name = fileName.substringBeforeLast(".").ifBlank { type.displayName },
+                    name = if (isArchiveName) fileName.substringBeforeLast(".") else "",
                     type = type,
                     version = "",
                     installed = false,

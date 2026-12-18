@@ -14,6 +14,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.util.UUID
 import java.util.zip.GZIPInputStream
 import java.util.zip.ZipInputStream
@@ -100,6 +101,7 @@ class RuntimeManager(private val context: Context) {
                     Exception("La última release de $repo no contiene archivos descargables.")
                 )
 
+            var firstAnyMatch: String? = null
             for (i in 0 until assets.length()) {
                 val asset = assets.optJSONObject(i) ?: continue
                 val name = asset.optString("name")
@@ -107,8 +109,16 @@ class RuntimeManager(private val context: Context) {
                 if (downloadUrl.isBlank()) continue
                 val matches = if (filter.isBlank()) true else name.contains(filter, ignoreCase = true)
                 if (matches) {
-                    return@withContext Result.success(downloadUrl)
+                    if (hasSupportedArchiveExtension(name)) {
+                        return@withContext Result.success(downloadUrl)
+                    }
+                    if (firstAnyMatch == null) {
+                        firstAnyMatch = downloadUrl
+                    }
                 }
+            }
+            if (firstAnyMatch != null) {
+                return@withContext Result.success(firstAnyMatch)
             }
 
             Result.failure(
@@ -137,12 +147,6 @@ class RuntimeManager(private val context: Context) {
         var partFile: File? = null
         var connection: HttpURLConnection? = null
         try {
-            val targetDir = folderFor(pkg.type)
-            val fileName = sanitizeFileName(extractFileNameFromUrl(urlString, pkg.type))
-            val finalFile = File(targetDir, fileName)
-            partFile = File(targetDir, "$fileName.part")
-            if (partFile.exists()) partFile.delete()
-
             val url = URL(urlString)
             connection = (url.openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
@@ -156,6 +160,18 @@ class RuntimeManager(private val context: Context) {
             if (code !in 200..299) {
                 return@withContext Result.failure(Exception("Error HTTP $code al descargar el paquete."))
             }
+
+            val targetDir = folderFor(pkg.type)
+            val resolvedName = extractFileName(
+                originalUrl = urlString,
+                finalUrl = connection.url?.toString(),
+                contentDisposition = connection.getHeaderField("Content-Disposition"),
+                type = pkg.type
+            )
+            val fileName = sanitizeFileName(resolvedName)
+            val finalFile = File(targetDir, fileName)
+            partFile = File(targetDir, "$fileName.part")
+            if (partFile.exists()) partFile.delete()
 
             val totalBytes = connection.contentLengthLong
             var downloadedBytes = 0L
@@ -472,10 +488,10 @@ class RuntimeManager(private val context: Context) {
             assetFilter = "amd64-wow64.tar.xz"
         ),
         RuntimePackage(
-            id = "rec-box64-0.3.0",
+            id = "rec-box64-0.4.4",
             name = "Box64 ARM64",
             type = RuntimeType.BOX64,
-            version = "0.3.0",
+            version = "0.4.4",
             installed = false,
             sizeMb = 14f,
             downloadUrl = null,
@@ -559,9 +575,68 @@ class RuntimeManager(private val context: Context) {
         return bytes / (1024f * 1024f)
     }
 
-    private fun extractFileNameFromUrl(url: String, type: RuntimeType): String {
-        val pathPart = url.substringBefore("?").substringBefore("#").substringAfterLast("/")
-        return pathPart.ifBlank { "${type.folderName}_${System.currentTimeMillis()}.tar.xz" }
+    private fun hasSupportedArchiveExtension(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".zip") ||
+            lower.endsWith(".tar.gz") || lower.endsWith(".tgz") ||
+            lower.endsWith(".tar.xz") || lower.endsWith(".txz")
+    }
+
+    private fun extractFileName(
+        originalUrl: String,
+        finalUrl: String?,
+        contentDisposition: String?,
+        type: RuntimeType
+    ): String {
+        // 1) Header HTTP Content-Disposition
+        parseFileNameFromDisposition(contentDisposition)?.let { return it }
+
+        // 2) Parámetros de query firmados (ej. GitHub release-assets: rscd / response-content-disposition)
+        for (candidateUrl in listOfNotNull(finalUrl, originalUrl)) {
+            val query = candidateUrl.substringAfter("?", "").substringBefore("#")
+            if (query.isNotBlank()) {
+                for (pair in query.split("&")) {
+                    val key = pair.substringBefore("=").lowercase()
+                    if (key == "response-content-disposition" || key == "rscd") {
+                        val rawValue = pair.substringAfter("=", "")
+                        val decoded = runCatching { URLDecoder.decode(rawValue, "UTF-8") }.getOrNull()
+                        parseFileNameFromDisposition(decoded)?.let { return it }
+                    }
+                }
+            }
+        }
+
+        // 3) Nombre del path (priorizando el que tenga extensión de archivo soportada)
+        val finalPath = finalUrl?.substringBefore("?")?.substringBefore("#")?.substringAfterLast("/")
+        if (!finalPath.isNullOrBlank() && hasSupportedArchiveExtension(finalPath)) {
+            return finalPath
+        }
+        val origPath = originalUrl.substringBefore("?").substringBefore("#").substringAfterLast("/")
+        if (origPath.isNotBlank() && hasSupportedArchiveExtension(origPath)) {
+            return origPath
+        }
+
+        return finalPath?.takeIf { it.isNotBlank() }
+            ?: origPath.ifBlank { "${type.folderName}_${System.currentTimeMillis()}.tar.xz" }
+    }
+
+    private fun parseFileNameFromDisposition(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        // Soporta filename*=UTF-8''archivo.tar.gz
+        val utf8Match = Regex("""filename\*\s*=\s*[^']*'[^']*'([^;\r\n]+)""", RegexOption.IGNORE_CASE)
+            .find(header)
+        if (utf8Match != null) {
+            val decoded = runCatching { URLDecoder.decode(utf8Match.groupValues[1].trim(), "UTF-8") }.getOrNull()
+            if (!decoded.isNullOrBlank()) return decoded.substringAfterLast("/").substringAfterLast("\\")
+        }
+        // Soporta filename="archivo.tar.gz" o filename=archivo.tar.gz
+        val plainMatch = Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
+            .find(header)
+        if (plainMatch != null) {
+            val raw = plainMatch.groupValues[1].trim()
+            if (raw.isNotBlank()) return raw.substringAfterLast("/").substringAfterLast("\\")
+        }
+        return null
     }
 
     private fun stripArchiveExtension(name: String): String {
