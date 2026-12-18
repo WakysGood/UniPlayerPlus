@@ -29,7 +29,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Terminal
@@ -172,75 +174,92 @@ fun GameSessionScreen(
 
         // Aviso limpio si falta el contenedor base (PRoot / rootfs) o runtimes
         if (state == SessionState.MISSING_RUNTIME && launchSpec != null) {
-            Column(
+            val warningScroll = rememberScrollState()
+            Box(
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .widthIn(max = 480.dp)
-                    .padding(20.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
-                    .border(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outline,
-                        shape = RoundedCornerShape(16.dp)
-                    )
-                    .padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .align(if (showLogsPanel) Alignment.TopCenter else Alignment.Center)
+                    .fillMaxWidth()
+                    .then(
+                        if (showLogsPanel) {
+                            Modifier
+                                .fillMaxHeight(0.54f)
+                                .padding(top = 44.dp)
+                        } else {
+                            Modifier.padding(top = 44.dp, bottom = 16.dp)
+                        }
+                    ),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.WarningAmber,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(32.dp)
-                )
-                Text(
-                    text = "Componentes internos faltantes",
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                val missingContainer = containerStatus?.missingContainerComponents.orEmpty()
-                if (missingContainer.isNotEmpty()) {
-                    Text(
-                        text = "Contenedor base: ${missingContainer.joinToString(", ")}.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                val missingNames = launchSpec!!.missingRuntimes.joinToString(", ") { it.displayName }
-                if (missingNames.isNotEmpty()) {
-                    Text(
-                        text = "Runtimes: $missingNames.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Text(
-                    text = "El entorno es autónomo (sin apps externas). Se generó launch_env.sh en el prefijo dedicado.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(
-                        onClick = onNavigateToRuntimes,
-                        shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 500.dp)
+                        .padding(horizontal = 20.dp, vertical = 8.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.94f))
+                        .border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(16.dp)
                         )
-                    ) {
-                        Text("Ir a Runtimes")
+                        .verticalScroll(warningScroll)
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp)
+                    )
+                    Text(
+                        text = "Componentes internos faltantes",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    val missingContainer = containerStatus?.missingContainerComponents.orEmpty()
+                    if (missingContainer.isNotEmpty()) {
+                        Text(
+                            text = "Contenedor base: ${missingContainer.joinToString(", ")}.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    Button(
-                        onClick = { showLogsPanel = true },
-                        shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            contentColor = MaterialTheme.colorScheme.onSurface
+                    val missingNames = launchSpec!!.missingRuntimes.joinToString(", ") { it.displayName }
+                    if (missingNames.isNotEmpty()) {
+                        Text(
+                            text = "Runtimes: $missingNames.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    ) {
-                        Text("Ver logs")
+                    }
+                    Text(
+                        text = "El entorno es autónomo (sin apps externas). Se generó launch_env.sh en el prefijo dedicado.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = onNavigateToRuntimes,
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        ) {
+                            Text("Ir a Runtimes")
+                        }
+                        Button(
+                            onClick = { showLogsPanel = !showLogsPanel },
+                            shape = RoundedCornerShape(50),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            )
+                        ) {
+                            Text(if (showLogsPanel) "Ocultar logs" else "Ver logs")
+                        }
                     }
                 }
             }

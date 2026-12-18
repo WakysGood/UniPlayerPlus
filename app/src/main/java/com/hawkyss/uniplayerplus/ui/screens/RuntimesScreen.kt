@@ -75,8 +75,11 @@ fun RuntimesScreen(
     val scope = rememberCoroutineScope()
 
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
+    var rootfsInstalled by remember { mutableStateOf(runtimeManager.isRootfsInstalled()) }
+    var rootfsSizeMb by remember { mutableStateOf(runtimeManager.getRootfsSizeMb()) }
     var showAddMenuDialog by remember { mutableStateOf(false) }
     var showUrlDialog by remember { mutableStateOf(false) }
+    var showRootfsUrlDialog by remember { mutableStateOf(false) }
     var urlDialogInitialType by remember { mutableStateOf(RuntimeType.WINE) }
     var pendingImportType by remember { mutableStateOf<RuntimeType?>(null) }
     var downloadErrorDialog by remember { mutableStateOf<Pair<RuntimeType, String>?>(null) }
@@ -84,6 +87,11 @@ fun RuntimesScreen(
     var isBusy by remember { mutableStateOf(false) }
     var busyStatus by remember { mutableStateOf("") }
     var busyProgress by remember { mutableIntStateOf(-1) } // -1 = indeterminado
+
+    fun refreshRootfsStatus() {
+        rootfsInstalled = runtimeManager.isRootfsInstalled()
+        rootfsSizeMb = runtimeManager.getRootfsSizeMb()
+    }
 
     fun showMessage(message: String) {
         scope.launch {
@@ -133,6 +141,60 @@ fun RuntimesScreen(
                     val msg = err.message ?: "falló la descarga o extracción"
                     downloadErrorDialog = pkg.type to msg
                     showMessage("Error: $msg")
+                }
+            )
+        }
+    }
+
+    val rootfsPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null && !isBusy) {
+            isBusy = true
+            busyProgress = -1
+            busyStatus = "Preparando rootfs..."
+            scope.launch {
+                val result = runtimeManager.importRootfs(
+                    uri = uri,
+                    onStatus = { status -> busyStatus = status }
+                )
+                isBusy = false
+                busyProgress = -1
+                busyStatus = ""
+                result.fold(
+                    onSuccess = { sizeMb ->
+                        refreshRootfsStatus()
+                        showMessage("Rootfs instalado (${String.format(Locale.US, "%.1f MB", sizeMb)})")
+                    },
+                    onFailure = { err ->
+                        showMessage("Error al importar rootfs: ${err.message ?: "formato inválido"}")
+                    }
+                )
+            }
+        }
+    }
+
+    fun startRootfsDownload(url: String) {
+        if (isBusy) return
+        isBusy = true
+        busyProgress = 0
+        busyStatus = "Descargando rootfs 0%..."
+        scope.launch {
+            val result = runtimeManager.downloadAndInstallRootfs(
+                urlString = url,
+                onProgress = { pct -> busyProgress = pct },
+                onStatus = { status -> busyStatus = status }
+            )
+            isBusy = false
+            busyProgress = -1
+            busyStatus = ""
+            result.fold(
+                onSuccess = { sizeMb ->
+                    refreshRootfsStatus()
+                    showMessage("Rootfs instalado (${String.format(Locale.US, "%.1f MB", sizeMb)})")
+                },
+                onFailure = { err ->
+                    showMessage("Error al descargar rootfs: ${err.message ?: "falló la descarga o extracción"}")
                 }
             )
         }
@@ -261,6 +323,28 @@ fun RuntimesScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                item(key = "header_rootfs") {
+                    Text(
+                        text = "Contenedor base",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onBackground,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 2.dp)
+                    )
+                }
+                item(key = "card_rootfs") {
+                    RootfsCard(
+                        installed = rootfsInstalled,
+                        sizeMb = rootfsSizeMb,
+                        isBusy = isBusy,
+                        onImportLocal = { rootfsPicker.launch(arrayOf("*/*")) },
+                        onDownloadUrl = { showRootfsUrlDialog = true },
+                        onDelete = {
+                            runtimeManager.deleteRootfs()
+                            refreshRootfsStatus()
+                            showMessage("Contenedor base (rootfs) eliminado")
+                        }
+                    )
+                }
                 RuntimeType.entries.forEach { type ->
                     val itemsForType = grouped[type].orEmpty()
                     if (itemsForType.isNotEmpty()) {
@@ -425,6 +509,17 @@ fun RuntimesScreen(
         )
     }
 
+    // Diálogo para descargar rootfs desde URL directa
+    if (showRootfsUrlDialog) {
+        RootfsFromUrlDialog(
+            onDismiss = { showRootfsUrlDialog = false },
+            onConfirm = { url ->
+                showRootfsUrlDialog = false
+                startRootfsDownload(url)
+            }
+        )
+    }
+
     // Diálogo para pegar URL directa de GitHub Releases
     if (showUrlDialog) {
         DownloadFromUrlDialog(
@@ -451,6 +546,174 @@ fun RuntimesScreen(
             }
         )
     }
+}
+
+@Composable
+private fun RootfsCard(
+    installed: Boolean,
+    sizeMb: Float,
+    isBusy: Boolean,
+    onImportLocal: () -> Unit,
+    onDownloadUrl: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val sizeText = remember(sizeMb) {
+        String.format(Locale.US, "%.1f MB", sizeMb)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Contenedor base (Rootfs ARM64)",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (installed) "$sizeText · filesDir/container/rootfs" else "filesDir/container/rootfs",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (installed) "Instalado" else "No instalado",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (installed) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+            if (installed) {
+                IconButton(onClick = onDelete, enabled = !isBusy) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Eliminar rootfs",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = onImportLocal,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                Text(
+                    text = if (installed) "Reemplazar local" else "Importar local",
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+            Button(
+                onClick = onDownloadUrl,
+                enabled = !isBusy,
+                shape = RoundedCornerShape(50),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                    contentColor = MaterialTheme.colorScheme.onSurface
+                )
+            ) {
+                Text(
+                    text = "Desde URL",
+                    style = MaterialTheme.typography.labelMedium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RootfsFromUrlDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var urlText by remember { mutableStateOf("") }
+    val validUrl = urlText.trim().let { it.startsWith("https://") || it.startsWith("http://") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        titleContentColor = MaterialTheme.colorScheme.onSurface,
+        textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        title = { Text("Descargar Rootfs ARM64") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Pega un enlace directo (.tar.xz, .tar.gz, .tar o .zip) para extraerlo en filesDir/container/rootfs:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { urlText = it },
+                    singleLine = true,
+                    label = { Text("URL directa del Rootfs") },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = MaterialTheme.colorScheme.primary,
+                        unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                        focusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unfocusedLabelColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                        unfocusedTextColor = MaterialTheme.colorScheme.onSurface
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(urlText.trim()) },
+                enabled = validUrl,
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                )
+            ) {
+                Text("Descargar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = "Cancelar",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    )
 }
 
 @Composable

@@ -24,10 +24,222 @@ class RuntimeManager(private val context: Context) {
     private val baseDir: File
         get() = File(context.filesDir, "runtimes").apply { mkdirs() }
 
+    val rootfsDir: File
+        get() = File(File(context.filesDir, "container"), "rootfs").apply { mkdirs() }
+
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     fun folderFor(type: RuntimeType): File {
         return File(baseDir, type.folderName).apply { mkdirs() }
+    }
+
+    fun isRootfsInstalled(): Boolean {
+        val dir = File(File(context.filesDir, "container"), "rootfs")
+        return dir.exists() && (dir.listFiles()?.isNotEmpty() == true)
+    }
+
+    fun getRootfsSizeMb(): Float {
+        val dir = File(File(context.filesDir, "container"), "rootfs")
+        return calculateSizeMb(dir)
+    }
+
+    fun deleteRootfs(): Boolean {
+        val dir = File(File(context.filesDir, "container"), "rootfs")
+        if (!dir.exists()) return false
+        val deleted = dir.deleteRecursively()
+        dir.mkdirs()
+        return deleted
+    }
+
+    /**
+     * Importa un archivo rootfs local (.tar.xz, .tar.gz, .tar, .zip) y lo extrae directamente
+     * en filesDir/container/rootfs conservando permisos de ejecución y validando Zip Slip.
+     */
+    suspend fun importRootfs(
+        uri: Uri,
+        onStatus: (String) -> Unit = {}
+    ): Result<Float> = withContext(Dispatchers.IO) {
+        val fileName = sanitizeFileName(
+            resolveDisplayName(uri) ?: "rootfs_${System.currentTimeMillis()}.tar.xz"
+        )
+        val tempArchive = File(context.cacheDir, "import_$fileName")
+        try {
+            onStatus("Copiando rootfs ($fileName)...")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                tempArchive.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return@withContext Result.failure(Exception("No se pudo abrir el archivo rootfs seleccionado."))
+
+            val result = extractRootfsFromArchive(tempArchive, onStatus)
+            result
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            tempArchive.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Descarga un archivo rootfs desde URL y lo extrae directamente en filesDir/container/rootfs.
+     */
+    suspend fun downloadAndInstallRootfs(
+        urlString: String,
+        onProgress: (Int) -> Unit,
+        onStatus: (String) -> Unit
+    ): Result<Float> = withContext(Dispatchers.IO) {
+        val trimmed = urlString.trim()
+        if (trimmed.isBlank() || (!trimmed.startsWith("http://") && !trimmed.startsWith("https://"))) {
+            return@withContext Result.failure(IllegalArgumentException("URL de rootfs inválida."))
+        }
+
+        var partFile: File? = null
+        var tempArchive: File? = null
+        var connection: HttpURLConnection? = null
+        try {
+            onStatus("Descargando rootfs 0%...")
+            val url = URL(trimmed)
+            connection = (url.openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 20_000
+                readTimeout = 30_000
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", "UniPlayerPlus-Android")
+            }
+
+            val code = connection.responseCode
+            if (code !in 200..299) {
+                return@withContext Result.failure(Exception("Error HTTP $code al descargar el rootfs."))
+            }
+
+            val resolvedName = extractFileName(
+                originalUrl = trimmed,
+                finalUrl = connection.url?.toString(),
+                contentDisposition = connection.getHeaderField("Content-Disposition"),
+                type = RuntimeType.WINE
+            )
+            val fileName = sanitizeFileName(resolvedName)
+            tempArchive = File(context.cacheDir, "rootfs_$fileName")
+            partFile = File(context.cacheDir, "rootfs_$fileName.part")
+            if (partFile.exists()) partFile.delete()
+
+            val totalBytes = connection.contentLengthLong
+            var downloadedBytes = 0L
+            var lastReported = -1
+
+            connection.inputStream.use { input ->
+                partFile.outputStream().use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    var read: Int
+                    while (input.read(buffer).also { read = it } != -1) {
+                        output.write(buffer, 0, read)
+                        downloadedBytes += read
+                        if (totalBytes > 0L) {
+                            val pct = ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+                            if (pct != lastReported) {
+                                lastReported = pct
+                                onProgress(pct)
+                                onStatus("Descargando rootfs $pct%...")
+                            }
+                        }
+                    }
+                    output.flush()
+                }
+            }
+
+            if (tempArchive.exists()) tempArchive.delete()
+            if (!partFile.renameTo(tempArchive)) {
+                return@withContext Result.failure(Exception("No se pudo finalizar el archivo rootfs descargado."))
+            }
+            onProgress(100)
+            extractRootfsFromArchive(tempArchive, onStatus)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            connection?.disconnect()
+            partFile?.takeIf { it.exists() }?.delete()
+            tempArchive?.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    private suspend fun extractRootfsFromArchive(
+        archiveFile: File,
+        onStatus: (String) -> Unit
+    ): Result<Float> = withContext(Dispatchers.IO) {
+        val targetRootfs = File(File(context.filesDir, "container"), "rootfs")
+        if (targetRootfs.exists()) {
+            targetRootfs.deleteRecursively()
+        }
+        targetRootfs.mkdirs()
+
+        val canonicalDestDir = targetRootfs.canonicalPath
+        try {
+            onStatus("Extrayendo rootfs (${archiveFile.name})...")
+            when (detectArchiveFormat(archiveFile)) {
+                ArchiveFormat.ZIP -> extractZip(archiveFile, targetRootfs, canonicalDestDir)
+                ArchiveFormat.TAR_GZ -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        GZIPInputStream(raw).use { gz ->
+                            TarArchiveInputStream(gz).use { tar ->
+                                extractTar(tar, targetRootfs, canonicalDestDir)
+                            }
+                        }
+                    }
+                }
+                ArchiveFormat.TAR_XZ -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        XZInputStream(raw).use { xz ->
+                            TarArchiveInputStream(xz).use { tar ->
+                                extractTar(tar, targetRootfs, canonicalDestDir)
+                            }
+                        }
+                    }
+                }
+                ArchiveFormat.TAR -> {
+                    BufferedInputStream(archiveFile.inputStream()).use { raw ->
+                        TarArchiveInputStream(raw).use { tar ->
+                            extractTar(tar, targetRootfs, canonicalDestDir)
+                        }
+                    }
+                }
+                ArchiveFormat.UNKNOWN -> {
+                    targetRootfs.deleteRecursively()
+                    targetRootfs.mkdirs()
+                    return@withContext Result.failure(
+                        Exception("Formato de rootfs no soportado (${archiveFile.name}). Usa .zip, .tar, .tar.gz o .tar.xz.")
+                    )
+                }
+            }
+
+            // Si el archivo comprimido venía envuelto en una sola subcarpeta (ej. ubuntu-rootfs/bin), aplanar
+            flattenSingleWrapperDirIfNeeded(targetRootfs)
+            Result.success(calculateSizeMb(targetRootfs))
+        } catch (e: Exception) {
+            targetRootfs.deleteRecursively()
+            targetRootfs.mkdirs()
+            Result.failure(e)
+        }
+    }
+
+    private fun flattenSingleWrapperDirIfNeeded(rootfs: File) {
+        val entries = rootfs.listFiles() ?: return
+        if (entries.size != 1 || !entries[0].isDirectory) return
+        val wrapper = entries[0]
+        val looksLikeRootfs = File(wrapper, "bin").isDirectory ||
+            File(wrapper, "usr").isDirectory ||
+            File(wrapper, "etc").isDirectory
+        if (!looksLikeRootfs) return
+
+        val children = wrapper.listFiles() ?: return
+        for (child in children) {
+            val dest = File(rootfs, child.name)
+            if (!dest.exists()) {
+                child.renameTo(dest)
+            }
+        }
+        if (wrapper.listFiles().isNullOrEmpty()) {
+            wrapper.delete()
+        }
     }
 
     /**
