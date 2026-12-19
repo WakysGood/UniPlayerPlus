@@ -283,6 +283,7 @@ class EmbeddedContainerManager(private val context: Context) {
         // (ej. Winlator almacena box64 con modo 0644 dentro de box64-0.4.4.tzst)
         ensureExecutable(File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1"))
         ensureExecutable(File(effectiveRootfs, "lib/ld-linux-aarch64.so.1"))
+        ensureExecutable(File(effectiveRootfs, "usr/lib/libGL.so.1.7.0"))
         ensureExecutablesInDir(File(effectiveRootfs, "opt/wine/bin"))
         ensureExecutablesInDir(File(effectiveRootfs, "opt/wine/lib/wine/x86_64-unix"))
         wineDir?.let {
@@ -354,22 +355,29 @@ class EmbeddedContainerManager(private val context: Context) {
                     "shell=direct-exec"
                 }
                 val gameExe = "/mnt/game/${spec.detection.executableName}"
+                val unityExtraArgs = if (spec.detection.isUnityProject) {
+                    val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
+                    val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
+                    listOf("-logFile", "-", "-screen-fullscreen", "0", "-screen-width", wStr, "-screen-height", hStr)
+                } else {
+                    emptyList()
+                }
                 val directCmd = when {
                     hasGlibcLoader && box64Bin != null && wineBin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
                         "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
                         box64Bin, wineBin, gameExe
-                    )
+                    ) + unityExtraArgs
                     hasGlibcLoader && box64Bin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
                         "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
                         box64Bin, gameExe
-                    )
-                    box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe)
-                    wineBin != null -> listOf("-w", "/mnt/game", wineBin, gameExe)
-                    else -> listOf("-w", "/mnt/game", box64Bin!!, gameExe)
+                    ) + unityExtraArgs
+                    box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe) + unityExtraArgs
+                    wineBin != null -> listOf("-w", "/mnt/game", wineBin, gameExe) + unityExtraArgs
+                    else -> listOf("-w", "/mnt/game", box64Bin!!, gameExe) + unityExtraArgs
                 }
                 args.addAll(directCmd)
             }

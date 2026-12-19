@@ -133,6 +133,9 @@ class GameSessionManager(context: Context) {
             appendLog("Prefijo Wine preparado: ${prefixDir.absolutePath}")
             appendLog("Script generado: ${envScriptFile.absolutePath}")
 
+            val effectiveRootfs = containerManager.resolveEffectiveRootfsDir()
+            val hasLibGl = runtimeManager.ensureBundledZinkGlInstalled(effectiveRootfs) { appendLog(it) }
+
             val prootResult = containerManager.buildStandaloneProotCommandDetailed(
                 spec = spec,
                 gameFolder = spec.detection.resolvedFolder ?: game.folderPath,
@@ -142,8 +145,8 @@ class GameSessionManager(context: Context) {
             appendLog("Modo PRoot: ${prootResult.mode}")
             appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"} | exec=${prootResult.wineExecutable}")
             appendLog("Box64 dir: ${prootResult.box64Dir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.box64Bin ?: "(no encontrado)"} | exec=${prootResult.box64Executable}")
-            val hasLibc = File(containerManager.resolveEffectiveRootfsDir(), "usr/lib/libc.so.6").exists()
-            appendLog("Rootfs libc.so.6 existe: $hasLibc")
+            val hasLibc = File(effectiveRootfs, "usr/lib/libc.so.6").exists()
+            appendLog("Rootfs libc.so.6=$hasLibc | libGL.so.1.7.0=$hasLibGl")
             appendLog("Comando PRoot completo (${prootCommand.size} args): ${prootCommand.joinToString(" ")}")
 
             val missingContainer = status.missingContainerComponents
@@ -172,6 +175,15 @@ class GameSessionManager(context: Context) {
             server.start()
             x11Server = server
 
+            val kgslDevice = File("/dev/kgsl-3d0")
+            val hasAdrenoGpu = kgslDevice.exists() && kgslDevice.canRead()
+            val glBackendLabel = if (hasAdrenoGpu) {
+                "zink + Turnip (Adreno /dev/kgsl-3d0)"
+            } else {
+                "softpipe (OpenGL por software compatible universal)"
+            }
+            appendLog("Renderizador OpenGL: $glBackendLabel")
+
             // Entorno completo: configurar PATH, WINEPREFIX=/mnt/prefix, HOME, TMPDIR, LANG, TERM y PROOT_TMP_DIR antes de iniciar PRoot
             val processBuilder = ProcessBuilder(prootCommand).apply {
                 redirectErrorStream(true)
@@ -183,7 +195,20 @@ class GameSessionManager(context: Context) {
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
                 environment()["DISPLAY"] = server.displayString
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
-                environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+                environment()["XLIB_NO_SHM"] = "1"
+                environment()["WINE_D3D_CONFIG"] = "renderer=gl"
+                if (hasAdrenoGpu) {
+                    environment()["GALLIUM_DRIVER"] = "zink"
+                    environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+                    environment()["TU_DEBUG"] = "noconform"
+                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
+                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
+                } else {
+                    environment()["GALLIUM_DRIVER"] = "softpipe"
+                    environment()["LIBGL_ALWAYS_SOFTWARE"] = "1"
+                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.3"
+                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "430"
+                }
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
                 val loader64 = File(containerManager.nativeLibDir, "libproot-loader.so")

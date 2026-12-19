@@ -114,8 +114,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
             "60 FPS" -> "60"
             else -> "0"
         }
-        // Usar WineD3D integrado (builtin) para compatibilidad directa con X11 PutImage sin requerir DRI3
-        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        // Usar WineD3D sobre OpenGL (Mesa Xlib-GLX: zink o softpipe) con salida directa X11 PutImage sin DRI3/SHM
+        env["WINE_D3D_CONFIG"] = "renderer=gl"
+        env["XLIB_NO_SHM"] = "1"
         env["WINEDLLOVERRIDES"] = "d3d11=b;d3d10core=b;dxgi=b;d3d9=b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
 
         // Audio

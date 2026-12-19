@@ -18,6 +18,8 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -34,9 +36,12 @@ class EmbeddedX11Server(
 ) {
     private val running = AtomicBoolean(false)
     private val firstFrameFired = AtomicBoolean(false)
+    private val frameDirty = AtomicBoolean(false)
+    private val firstPutImageLogged = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val clientExecutor = Executors.newCachedThreadPool()
+    private var renderScheduler: ScheduledExecutorService? = null
     private val clients = CopyOnWriteArrayList<ClientSession>()
 
     @Volatile
@@ -126,6 +131,13 @@ class EmbeddedX11Server(
             displayNumber = socket.localPort - 6000
             running.set(true)
             onLog("Servidor X11 embebido escuchando en DISPLAY=$displayString (${screenWidth}x${screenHeight}).")
+            renderScheduler = Executors.newSingleThreadScheduledExecutor().also { scheduler ->
+                scheduler.scheduleAtFixedRate({
+                    if (running.get() && frameDirty.compareAndSet(true, false)) {
+                        renderFramebufferToSurface()
+                    }
+                }, 16L, 16L, TimeUnit.MILLISECONDS)
+            }
             acceptExecutor.execute {
                 while (running.get()) {
                     try {
@@ -148,6 +160,8 @@ class EmbeddedX11Server(
 
     fun stop() {
         running.set(false)
+        runCatching { renderScheduler?.shutdownNow() }
+        renderScheduler = null
         clients.forEach { runCatching { it.close() } }
         clients.clear()
         runCatching { serverSocket?.close() }
@@ -214,11 +228,32 @@ class EmbeddedX11Server(
         }
     }
 
-    private fun notifyFrameRendered() {
+    private fun resolveWindowOrigin(win: XWindow?): Pair<Int, Int> {
+        var ox = 0
+        var oy = 0
+        var cur = win
+        var depth = 0
+        while (cur != null && cur.id != rootWindowId && depth < 16) {
+            ox += cur.x
+            oy += cur.y
+            cur = windows[cur.parentId]
+            depth++
+        }
+        return ox to oy
+    }
+
+    private fun notifyFrameRendered(immediate: Boolean = false) {
         if (firstFrameFired.compareAndSet(false, true)) {
             onFirstFrame()
+            renderFramebufferToSurface()
+            return
         }
-        renderFramebufferToSurface()
+        if (immediate) {
+            frameDirty.set(false)
+            renderFramebufferToSurface()
+        } else {
+            frameDirty.set(true)
+        }
     }
 
     private inner class ClientSession(private val socket: Socket) {
@@ -265,16 +300,24 @@ class EmbeddedX11Server(
                     val opcode = header[0].toInt() and 0xFF
                     val dataByte = header[1].toInt() and 0xFF
                     val lengthWords = ByteBuffer.wrap(header, 2, 2).order(order).short.toInt() and 0xFFFF
-                    val bodyLen = (lengthWords - 1).coerceAtLeast(0) * 4
+                    val bodyLen = if (lengthWords == 0) {
+                        // Extensión BIG-REQUESTS: los siguientes 4 bytes son la longitud real en palabras de 32 bits
+                        val extLenBytes = ByteArray(4)
+                        input.readFully(extLenBytes)
+                        val bigLengthWords = ByteBuffer.wrap(extLenBytes).order(order).int
+                        (bigLengthWords - 2).coerceAtLeast(0) * 4
+                    } else {
+                        (lengthWords - 1).coerceAtLeast(0) * 4
+                    }
                     val body = ByteArray(bodyLen)
                     if (bodyLen > 0) input.readFully(body)
                     seq++
-                    if (traceAfterCreate && opcode != 16) {
-                        onLog("X11 post-create op=$opcode len=$lengthWords")
-                    }
                     handleRequest(opcode, dataByte, body, order)
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                if (running.get() && e !is java.io.EOFException && e !is java.net.SocketException) {
+                    onLog("X11 error en sesión cliente: ${e.javaClass.simpleName}: ${e.message}")
+                }
             } finally {
                 clients.remove(this)
                 close()
@@ -366,38 +409,64 @@ class EmbeddedX11Server(
                     val y = bb.short.toInt()
                     val w = bb.short.toInt() and 0xFFFF
                     val h = bb.short.toInt() and 0xFFFF
-                    windows[wid] = XWindow(wid, parent, x, y, w.coerceAtLeast(1), h.coerceAtLeast(1))
+                    var eventMask = 0
+                    if (bb.remaining() >= 12) {
+                        bb.short // border-width
+                        bb.short // class
+                        bb.int   // visual
+                        val valueMask = bb.int
+                        eventMask = extractEventMaskFromValueList(valueMask, bb)
+                    }
+                    windows[wid] = XWindow(wid, parent, x, y, w.coerceAtLeast(1), h.coerceAtLeast(1), eventMask = eventMask)
                     if (w >= 64 && h >= 64) {
                         traceAfterCreate = true
                         onLog("X11 CreateWindow wid=0x${wid.toString(16)} ${w}x${h}")
+                    }
+                }
+                2 -> { // ChangeWindowAttributes
+                    val wid = bb.int
+                    val valueMask = bb.int
+                    val mask = extractEventMaskFromValueList(valueMask, bb)
+                    if ((valueMask and 0x0800) != 0) {
+                        windows[wid]?.eventMask = mask
                     }
                 }
                 3 -> { // GetWindowAttributes
                     val wid = bb.int
                     val win = windows[wid]
                     val reply = ByteBuffer.allocate(44).order(order)
-                    reply.put(1).put(2) // backing store
+                    reply.put(1).put(0) // backing-store = NotUseful
                     reply.putShort(seq.toShort())
-                    reply.putInt(3) // extra words
-                    reply.putInt(defaultVisualId)
-                    reply.putShort(1) // InputOutput
-                    reply.put(0).put(0)
-                    reply.putInt(defaultColormapId)
-                    reply.put(1) // map-installed
-                    reply.put(if (win?.mapped == true) 2 else 0) // IsViewable
-                    reply.putShort(0)
-                    reply.putInt(win?.eventMask ?: 0)
-                    reply.putInt(win?.eventMask ?: 0)
-                    reply.putShort(0).putShort(0)
+                    reply.putInt(3) // extra words (12 bytes -> total 44)
+                    reply.putInt(defaultVisualId) // 8..11 visual
+                    reply.putShort(1) // 12..13 InputOutput
+                    reply.put(0).put(0) // 14..15 bit-gravity, win-gravity
+                    reply.putInt(0) // 16..19 backing-planes
+                    reply.putInt(0) // 20..23 backing-pixel
+                    reply.put(0) // 24 save-under
+                    reply.put(1) // 25 map-is-installed
+                    reply.put(if (win?.mapped == true) 2 else 0) // 26 map-state (0=Unmapped, 2=Viewable)
+                    reply.put(0) // 27 override-redirect
+                    reply.putInt(defaultColormapId) // 28..31 colormap
+                    reply.putInt(win?.eventMask ?: 0) // 32..35 all-event-masks
+                    reply.putInt(win?.eventMask ?: 0) // 36..39 your-event-mask
+                    reply.putShort(0).putShort(0) // 40..43 do-not-propagate-mask + pad
                     sendBytes(reply.array())
                 }
                 8 -> { // MapWindow
                     val wid = bb.int
                     val win = windows[wid]
                     win?.mapped = true
+                    if (win != null && win.width >= 64 && win.height >= 64) {
+                        inputFocusWindow = wid
+                    }
                     onLog("X11 MapWindow wid=0x${wid.toString(16)} (${win?.width ?: 0}x${win?.height ?: 0})")
+                    sendMapNotifyEvent(wid)
+                    if (win != null) {
+                        sendConfigureNotifyEvent(win)
+                    }
                     sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
-                    notifyFrameRendered()
+                    notifyFrameRendered(immediate = true)
                 }
                 10 -> { // UnmapWindow
                     val wid = bb.int
@@ -412,6 +481,7 @@ class EmbeddedX11Server(
                     if ((mask and 0x02) != 0 && bb.remaining() >= 4) win.y = bb.int
                     if ((mask and 0x04) != 0 && bb.remaining() >= 4) win.width = bb.int.coerceAtLeast(1)
                     if ((mask and 0x08) != 0 && bb.remaining() >= 4) win.height = bb.int.coerceAtLeast(1)
+                    sendConfigureNotifyEvent(win)
                 }
                 14 -> { // GetGeometry
                     val drawable = bb.int
@@ -490,6 +560,13 @@ class EmbeddedX11Server(
                     val data = ByteArray(byteCount.coerceAtMost(bb.remaining()))
                     bb.get(data)
                     windows[wid]?.properties?.put(prop, XProperty(type, format, data))
+                    val propName = atomNames[prop]
+                    if ((prop == 39 || propName == "_NET_WM_NAME") && data.isNotEmpty()) {
+                        val title = String(data, Charsets.UTF_8).trim('\u0000', ' ')
+                        if (title.isNotBlank()) {
+                            onLog("X11 título ventana wid=0x${wid.toString(16)}: \"$title\"")
+                        }
+                    }
                 }
                 20 -> { // GetProperty
                     val wid = bb.int
@@ -527,6 +604,13 @@ class EmbeddedX11Server(
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
                     reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                39 -> { // GetMotionEvents
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putInt(0) // nEvents = 0
+                    reply.put(ByteArray(20))
                     sendBytes(reply.array())
                 }
                 40 -> { // TranslateCoordinates
@@ -619,10 +703,46 @@ class EmbeddedX11Server(
                 }
                 55 -> { // CreateGC
                     val gcId = bb.int
-                    gcs[gcId] = XGc()
+                    bb.int // drawable
+                    val gc = XGc()
+                    if (bb.remaining() >= 4) {
+                        applyGcValueList(gc, bb.int, bb)
+                    }
+                    gcs[gcId] = gc
+                }
+                56 -> { // ChangeGC
+                    val gcId = bb.int
+                    val gc = gcs.getOrPut(gcId) { XGc() }
+                    if (bb.remaining() >= 4) {
+                        applyGcValueList(gc, bb.int, bb)
+                    }
                 }
                 60 -> { // FreeGC
                     gcs.remove(bb.int)
+                }
+                61 -> { // ClearArea
+                    val wid = bb.int
+                    val x = bb.short.toInt()
+                    val y = bb.short.toInt()
+                    val w = bb.short.toInt() and 0xFFFF
+                    val h = bb.short.toInt() and 0xFFFF
+                    val win = windows[wid]
+                    val (wx, wy) = resolveWindowOrigin(win)
+                    val rw = if (w == 0) (win?.width ?: screenWidth) - x else w
+                    val rh = if (h == 0) (win?.height ?: screenHeight) - y else h
+                    if (rw > 0 && rh > 0) {
+                        val paint = Paint().apply { color = Color.BLACK }
+                        synchronized(fbLock) {
+                            fbCanvas.drawRect(
+                                (wx + x).toFloat(),
+                                (wy + y).toFloat(),
+                                (wx + x + rw).toFloat(),
+                                (wy + y + rh).toFloat(),
+                                paint
+                            )
+                        }
+                        notifyFrameRendered()
+                    }
                 }
                 62 -> { // CopyArea
                     val srcDrawable = bb.int
@@ -642,9 +762,9 @@ class EmbeddedX11Server(
                             val dstRect = Rect(dstX, dstY, dstX + w, dstY + h)
                             Canvas(dstBmp).drawBitmap(srcBmp, srcRect, dstRect, null)
                         } else {
-                            val win = windows[dstDrawable]
-                            val ox = (win?.x ?: 0) + dstX
-                            val oy = (win?.y ?: 0) + dstY
+                            val (wx, wy) = resolveWindowOrigin(windows[dstDrawable])
+                            val ox = wx + dstX
+                            val oy = wy + dstY
                             val dstRect = Rect(ox, oy, ox + w, oy + h)
                             synchronized(fbLock) {
                                 fbCanvas.drawBitmap(srcBmp, srcRect, dstRect, null)
@@ -658,9 +778,7 @@ class EmbeddedX11Server(
                     val gcId = bb.int
                     val gc = gcs[gcId]
                     val paint = Paint().apply { color = gc?.foreground ?: Color.BLACK }
-                    val targetWin = windows[drawable]
-                    val ox = targetWin?.x ?: 0
-                    val oy = targetWin?.y ?: 0
+                    val (ox, oy) = resolveWindowOrigin(windows[drawable])
                     synchronized(fbLock) {
                         while (bb.remaining() >= 8) {
                             val rx = bb.short.toInt() + ox
@@ -680,13 +798,16 @@ class EmbeddedX11Server(
                     val dstX = bb.short.toInt()
                     val dstY = bb.short.toInt()
                     bb.get(); bb.get(); bb.short
-                    if (w > 0 && h > 0 && bb.remaining() >= w * h * 4) {
+                    val needed = w * h * 4
+                    if (w > 0 && h > 0 && bb.remaining() >= needed) {
+                        val baseOffset = bb.position()
                         val pixels = IntArray(w * h)
+                        var idx = baseOffset
                         for (i in pixels.indices) {
-                            val b = bb.get().toInt() and 0xFF
-                            val g = bb.get().toInt() and 0xFF
-                            val r = bb.get().toInt() and 0xFF
-                            bb.get()
+                            val b = body[idx].toInt() and 0xFF
+                            val g = body[idx + 1].toInt() and 0xFF
+                            val r = body[idx + 2].toInt() and 0xFF
+                            idx += 4
                             pixels[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
                         }
                         val targetBmp = pixmaps[drawable]
@@ -695,14 +816,68 @@ class EmbeddedX11Server(
                             c.drawBitmap(pixels, 0, w, dstX.toFloat(), dstY.toFloat(), w, h, true, null)
                         } else {
                             val win = windows[drawable]
-                            val ox = (win?.x ?: 0) + dstX
-                            val oy = (win?.y ?: 0) + dstY
+                            val (wx, wy) = resolveWindowOrigin(win)
+                            val ox = wx + dstX
+                            val oy = wy + dstY
                             synchronized(fbLock) {
                                 fbCanvas.drawBitmap(pixels, 0, w, ox.toFloat(), oy.toFloat(), w, h, true, null)
+                            }
+                            if (firstPutImageLogged.compareAndSet(false, true)) {
+                                onLog("X11 primer PutImage recibido (${w}x${h} en $ox,$oy) -> mostrando video.")
                             }
                             notifyFrameRendered()
                         }
                     }
+                }
+                73 -> { // GetImage
+                    val drawable = bb.int
+                    val x = bb.short.toInt()
+                    val y = bb.short.toInt()
+                    val w = (bb.short.toInt() and 0xFFFF).coerceIn(1, screenWidth)
+                    val h = (bb.short.toInt() and 0xFFFF).coerceIn(1, screenHeight)
+                    bb.int // plane-mask
+                    val byteCount = w * h * 4
+                    val reply = ByteBuffer.allocate(32 + byteCount).order(order)
+                    reply.put(1).put(24) // depth = 24
+                    reply.putShort(seq.toShort())
+                    reply.putInt(byteCount / 4)
+                    reply.putInt(defaultVisualId)
+                    reply.put(ByteArray(20))
+                    val pixels = IntArray(w * h)
+                    val srcBmp = pixmaps[drawable]
+                    if (srcBmp != null) {
+                        val cw = w.coerceAtMost((srcBmp.width - x).coerceAtLeast(0))
+                        val ch = h.coerceAtMost((srcBmp.height - y).coerceAtLeast(0))
+                        if (cw > 0 && ch > 0 && x >= 0 && y >= 0) {
+                            runCatching { srcBmp.getPixels(pixels, 0, w, x, y, cw, ch) }
+                        }
+                    } else {
+                        val (wx, wy) = resolveWindowOrigin(windows[drawable])
+                        val sx = (wx + x).coerceAtLeast(0)
+                        val sy = (wy + y).coerceAtLeast(0)
+                        val cw = w.coerceAtMost((screenWidth - sx).coerceAtLeast(0))
+                        val ch = h.coerceAtMost((screenHeight - sy).coerceAtLeast(0))
+                        if (cw > 0 && ch > 0) {
+                            synchronized(fbLock) {
+                                runCatching { framebuffer.getPixels(pixels, 0, w, sx, sy, cw, ch) }
+                            }
+                        }
+                    }
+                    for (px in pixels) {
+                        reply.put((px and 0xFF).toByte())
+                        reply.put(((px shr 8) and 0xFF).toByte())
+                        reply.put(((px shr 16) and 0xFF).toByte())
+                        reply.put(0)
+                    }
+                    sendBytes(reply.array())
+                }
+                83 -> { // ListInstalledColormaps
+                    val reply = ByteBuffer.allocate(36).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(1)
+                    reply.putShort(1) // n = 1
+                    reply.put(ByteArray(22))
+                    reply.putInt(defaultColormapId)
+                    sendBytes(reply.array())
                 }
                 84 -> { // AllocColor
                     bb.int // cmap
@@ -724,6 +899,12 @@ class EmbeddedX11Server(
                     reply.putShort(-1).putShort(-1).putShort(-1)
                     reply.putShort(-1).putShort(-1).putShort(-1)
                     reply.put(ByteArray(8))
+                    sendBytes(reply.array())
+                }
+                86, 87 -> { // AllocColorCells / AllocColorPlanes
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
                     sendBytes(reply.array())
                 }
                 91 -> { // QueryColors
@@ -757,20 +938,42 @@ class EmbeddedX11Server(
                     sendBytes(reply.array())
                 }
                 98 -> { // QueryExtension
+                    val nameLen = if (bb.remaining() >= 2) bb.short.toInt() and 0xFFFF else 0
+                    if (bb.remaining() >= 2) bb.short
+                    val nameBytes = ByteArray(nameLen.coerceAtMost(bb.remaining()))
+                    if (nameBytes.isNotEmpty()) bb.get(nameBytes)
+                    val extName = String(nameBytes, Charsets.UTF_8)
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
-                    reply.put(0) // present = false (fuerza software/X11 PutImage estable sin DRI3)
-                    reply.put(ByteArray(23))
+                    if (extName == "BIG-REQUESTS") {
+                        reply.put(1) // present = true
+                        reply.put(128.toByte()) // major-opcode
+                        reply.put(0) // first-event
+                        reply.put(0) // first-error
+                        reply.put(ByteArray(20))
+                    } else {
+                        reply.put(0) // present = false (fuerza XPutImage sin DRI3/SHM)
+                        reply.put(ByteArray(23))
+                    }
                     sendBytes(reply.array())
                 }
                 99 -> { // ListExtensions
-                    val reply = ByteBuffer.allocate(32).order(order)
-                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    val extName = "BIG-REQUESTS".toByteArray(Charsets.UTF_8)
+                    val payloadLen = 1 + extName.size
+                    val pad = (4 - (payloadLen % 4)) % 4
+                    val reply = ByteBuffer.allocate(32 + payloadLen + pad).order(order)
+                    reply.put(1).put(1) // n = 1 extensión
+                    reply.putShort(seq.toShort())
+                    reply.putInt((payloadLen + pad) / 4)
                     reply.put(ByteArray(24))
+                    reply.put(extName.size.toByte())
+                    reply.put(extName)
+                    repeat(pad) { reply.put(0) }
                     sendBytes(reply.array())
                 }
                 101 -> { // GetKeyboardMapping
-                    val count = dataByte.coerceAtLeast(1)
+                    if (bb.remaining() >= 1) bb.get() // first-keycode
+                    val count = if (bb.remaining() >= 1) (bb.get().toInt() and 0xFF).coerceAtLeast(1) else 1
                     val symsPerCode = 2
                     val reply = ByteBuffer.allocate(32 + count * symsPerCode * 4).order(order)
                     reply.put(1).put(symsPerCode.toByte()).putShort(seq.toShort())
@@ -824,6 +1027,13 @@ class EmbeddedX11Server(
                     reply.put(ByteArray(16))
                     sendBytes(reply.array())
                 }
+                128 -> { // BIG-REQUESTS: BigReqEnable
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putInt(4194303) // max request length in 4-byte units (~16 MB)
+                    reply.put(ByteArray(20))
+                    sendBytes(reply.array())
+                }
                 else -> {
                     // Registrar solo opcodes no manejados (excluyendo los silenciosos comunes como ChangeWindowAttributes/Bell/etc.)
                     if (opcode !in setOf(2, 4, 19, 22, 27, 28, 33, 34, 41, 45, 46, 51, 56, 57, 58, 59, 61, 64, 65, 66, 67, 74, 75, 76, 78, 79, 80, 102, 104, 105, 107, 127)) {
@@ -831,6 +1041,66 @@ class EmbeddedX11Server(
                     }
                 }
             }
+        }
+
+        private fun extractEventMaskFromValueList(valueMask: Int, bb: ByteBuffer): Int {
+            var mask = 0
+            for (bit in 0 until 15) {
+                val flag = 1 shl bit
+                if ((valueMask and flag) != 0) {
+                    if (bb.remaining() < 4) break
+                    val value = bb.int
+                    if (flag == 0x0800) { // CWEventMask
+                        mask = value
+                    }
+                }
+            }
+            return mask
+        }
+
+        private fun applyGcValueList(gc: XGc, valueMask: Int, bb: ByteBuffer) {
+            for (bit in 0 until 23) {
+                val flag = 1 shl bit
+                if ((valueMask and flag) != 0) {
+                    if (bb.remaining() < 4) break
+                    val value = bb.int
+                    if (flag == 0x04) { // GCForeground
+                        gc.foreground = (0xFF shl 24) or (value and 0x00FFFFFF)
+                    } else if (flag == 0x08) { // GCBackground
+                        gc.background = (0xFF shl 24) or (value and 0x00FFFFFF)
+                    }
+                }
+            }
+        }
+
+        private fun sendMapNotifyEvent(wid: Int) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(19) // MapNotify
+            ev.put(0)
+            ev.putShort(seq.toShort())
+            ev.putInt(wid) // event
+            ev.putInt(wid) // window
+            ev.put(0) // override-redirect
+            ev.put(ByteArray(19))
+            sendBytes(ev.array())
+        }
+
+        private fun sendConfigureNotifyEvent(win: XWindow) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(22) // ConfigureNotify
+            ev.put(0)
+            ev.putShort(seq.toShort())
+            ev.putInt(win.id) // event
+            ev.putInt(win.id) // window
+            ev.putInt(0) // above-sibling
+            ev.putShort(win.x.toShort())
+            ev.putShort(win.y.toShort())
+            ev.putShort(win.width.toShort())
+            ev.putShort(win.height.toShort())
+            ev.putShort(0) // border-width
+            ev.put(0) // override-redirect
+            ev.put(ByteArray(5))
+            sendBytes(ev.array())
         }
 
         private fun sendExposeEvent(wid: Int, w: Int, h: Int) {

@@ -236,6 +236,10 @@ class RuntimeManager(private val context: Context) {
                 extractArchiveInto(tempPulse, pulseDir, pulseDir.canonicalPath)
             }
 
+            // 3.5) Instalar libGL.so.1.7.0 (Mesa Zink/Softpipe Xlib-GLX) para resolver el symlink libGL.so.1 del rootfs
+            onStatus("Instalando OpenGL (Zink/Softpipe)...")
+            ensureBundledZinkGlInstalled(targetRootfs) { msg -> onStatus(msg) }
+
             // 4) Verificar estructura real del rootfs (sin exigir /bin/sh para Winlator)
             onStatus("Verificando estructura del contenedor...")
             if (!isValidRootfsStructure(targetRootfs)) {
@@ -256,6 +260,45 @@ class RuntimeManager(private val context: Context) {
             tempRootfs.takeIf { it.exists() }?.delete()
             tempPatches.takeIf { it.exists() }?.delete()
             tempPulse.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Extrae usr/lib/libGL.so.1.7.0 desde assets/winlator/graphics_driver/zink-22.2.5.tzst
+     * dentro del rootfs si falta (en Winlator 11.3, rootfs/usr/lib/libGL.so.1 es un symlink a libGL.so.1.7.0).
+     */
+    fun ensureBundledZinkGlInstalled(
+        rootfsDir: File,
+        onLog: (String) -> Unit = {}
+    ): Boolean {
+        val targetLib = File(rootfsDir, "usr/lib/libGL.so.1.7.0")
+        if (targetLib.isFile && targetLib.length() > 1024L) {
+            return true
+        }
+        val zinkAsset = "$BUNDLED_WINLATOR_DIR/graphics_driver/zink-22.2.5.tzst"
+        if (!assetExists(zinkAsset)) {
+            onLog("WARN: Asset $zinkAsset no encontrado; libGL.so.1 podría faltar.")
+            return false
+        }
+        val tempZink = File(context.cacheDir, "bundled_zink_gl.tzst")
+        return try {
+            onLog("Instalando Mesa OpenGL (zink-22.2.5 -> usr/lib/libGL.so.1.7.0)...")
+            copyAssetToFile(zinkAsset, tempZink)
+            val (_, stats) = extractArchiveInto(tempZink, rootfsDir, rootfsDir.canonicalPath)
+            runCatching { Os.chmod(targetLib.absolutePath, 493) }
+            targetLib.setExecutable(true, false)
+            val ok = targetLib.isFile && targetLib.length() > 1024L
+            if (ok) {
+                onLog("Mesa OpenGL instalado (${stats.files} archivo(s), ${targetLib.length() / 1024} KB).")
+            } else {
+                onLog("WARN: No se encontró usr/lib/libGL.so.1.7.0 tras extraer zink-22.2.5.tzst.")
+            }
+            ok
+        } catch (e: Exception) {
+            onLog("WARN: Error instalando Mesa OpenGL (zink): ${e.message}")
+            false
+        } finally {
+            tempZink.takeIf { it.exists() }?.delete()
         }
     }
 
