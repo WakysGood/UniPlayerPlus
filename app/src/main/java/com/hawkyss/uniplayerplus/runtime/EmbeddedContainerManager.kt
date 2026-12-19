@@ -209,13 +209,13 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("${box64Dir.absolutePath}:/opt/box64")
         }
 
-        val wineBin = findBinaryInside(wineDir, listOf("bin/wine", "bin/wine64", "wine", "wine64"), "/opt/wine")
-            ?: findBinaryInside(effectiveRootfs, listOf("usr/bin/wine", "bin/wine", "opt/wine/bin/wine"), "")
-        val box64Bin = findBinaryInside(box64Dir, listOf("bin/box64", "usr/bin/box64", "box64"), "/opt/box64")
+        val wineBin = findBinaryInside(wineDir, listOf("bin/wine", "bin/wine64", "usr/bin/wine", "wine", "wine64"), "/opt/wine")
+            ?: findBinaryInside(effectiveRootfs, listOf("opt/wine/bin/wine", "opt/wine/bin/wine64", "usr/bin/wine", "bin/wine"), "")
+        val box64Bin = findBinaryInside(box64Dir, listOf("usr/local/bin/box64", "usr/bin/box64", "bin/box64", "box64"), "/opt/box64")
             ?: findBinaryInside(effectiveRootfs, listOf("usr/local/bin/box64", "usr/bin/box64", "bin/box64"), "")
 
         val defaultPath = buildString {
-            append("/opt/wine/bin:/opt/box64/bin:/opt/box64:")
+            append("/opt/wine/bin:/opt/box64/usr/local/bin:/opt/box64/bin:/opt/box64:")
             append(DEFAULT_PROOT_PATH)
         }
         val envExports = buildList {
@@ -225,7 +225,8 @@ class EmbeddedContainerManager(private val context: Context) {
             add("export LANG=\"en_US.UTF-8\"")
             add("export TERM=\"xterm-256color\"")
             spec.environmentVariables.entries.forEach { (k, v) ->
-                add("export $k=\"${v.replace("\"", "\\\"")}\"")
+                val value = if (k == "WINEPREFIX") "/mnt/prefix" else v
+                add("export $k=\"${value.replace("\"", "\\\"")}\"")
             }
         }.joinToString("; ")
         val saveLinkCmd = if (spec.saveInGameFolder) {
@@ -254,22 +255,26 @@ class EmbeddedContainerManager(private val context: Context) {
                     }
                 )
             }
-            androidShell != null -> {
-                mode = "shell=/system/bin/sh"
-                args.add("-b")
-                args.add("/system/bin/sh:/bin/sh")
-                args.addAll(listOf("-w", "/mnt/game", "/bin/sh", "-c", shellCommand))
-            }
-            else -> {
+            box64Bin != null || wineBin != null -> {
                 mode = "shell=direct-exec"
                 val gameExe = "/mnt/game/${spec.detection.executableName}"
                 val directCmd = when {
                     box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe)
                     wineBin != null -> listOf("-w", "/mnt/game", wineBin, gameExe)
-                    box64Bin != null -> listOf("-w", "/mnt/game", box64Bin, gameExe)
-                    else -> listOf("-w", "/mnt/game", gameExe)
+                    else -> listOf("-w", "/mnt/game", box64Bin!!, gameExe)
                 }
                 args.addAll(directCmd)
+            }
+            androidShell != null -> {
+                mode = "shell=/system/bin/sh"
+                args.add("-b")
+                args.add("/system/bin/sh:/usr/bin/sh")
+                args.addAll(listOf("-w", "/mnt/game", "/usr/bin/sh", "-c", shellCommand))
+            }
+            else -> {
+                mode = "shell=direct-exec"
+                val gameExe = "/mnt/game/${spec.detection.executableName}"
+                args.addAll(listOf("-w", "/mnt/game", gameExe))
             }
         }
 

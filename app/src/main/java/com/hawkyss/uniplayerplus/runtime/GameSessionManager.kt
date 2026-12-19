@@ -123,13 +123,14 @@ class GameSessionManager(context: Context) {
                 return
             }
 
-            // Entorno completo: configurar PATH, HOME, TMPDIR, LANG, TERM y PROOT_TMP_DIR antes de iniciar PRoot
+            // Entorno completo: configurar PATH, WINEPREFIX=/mnt/prefix, HOME, TMPDIR, LANG, TERM y PROOT_TMP_DIR antes de iniciar PRoot
             val processBuilder = ProcessBuilder(prootCommand).apply {
                 redirectErrorStream(true)
                 environment().putAll(spec.environmentVariables)
+                environment()["WINEPREFIX"] = "/mnt/prefix"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
-                environment()["PATH"] = "/opt/wine/bin:/opt/box64/bin:/opt/box64:${EmbeddedContainerManager.DEFAULT_PROOT_PATH}"
+                environment()["PATH"] = "/opt/wine/bin:/opt/box64/usr/local/bin:/opt/box64/bin:/opt/box64:${EmbeddedContainerManager.DEFAULT_PROOT_PATH}"
                 environment()["HOME"] = "/root"
                 environment()["TMPDIR"] = "/tmp"
                 environment()["LANG"] = "en_US.UTF-8"
