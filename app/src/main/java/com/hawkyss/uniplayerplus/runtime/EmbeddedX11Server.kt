@@ -256,6 +256,7 @@ class EmbeddedX11Server(
                 sendConnectionSetupSuccess(order)
                 onLog("Cliente X11 conectado (${socket.inetAddress.hostAddress}).")
 
+                var loggedOps = 0
                 while (running.get() && !socket.isClosed) {
                     val header = ByteArray(4)
                     input.readFully(header)
@@ -266,6 +267,10 @@ class EmbeddedX11Server(
                     val body = ByteArray(bodyLen)
                     if (bodyLen > 0) input.readFully(body)
                     seq++
+                    if (loggedOps < 25) {
+                        loggedOps++
+                        onLog("X11 op=$opcode len=$lengthWords")
+                    }
                     handleRequest(opcode, dataByte, body, order)
                 }
             } catch (_: Exception) {
@@ -499,6 +504,12 @@ class EmbeddedX11Server(
                     repeat(pad) { reply.put(0) }
                     sendBytes(reply.array())
                 }
+                21 -> { // ListProperties
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0).putShort(0)
+                    reply.put(ByteArray(22))
+                    sendBytes(reply.array())
+                }
                 23 -> { // GetSelectionOwner
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(0).putShort(seq.toShort()).putInt(0).putInt(0)
@@ -509,6 +520,28 @@ class EmbeddedX11Server(
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
                     reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                40 -> { // TranslateCoordinates
+                    val srcWid = bb.int
+                    val dstWid = bb.int
+                    val sx = bb.short.toInt()
+                    val sy = bb.short.toInt()
+                    val srcWin = windows[srcWid]
+                    val dstWin = windows[dstWid]
+                    val dx = (srcWin?.x ?: 0) + sx - (dstWin?.x ?: 0)
+                    val dy = (srcWin?.y ?: 0) + sy - (dstWin?.y ?: 0)
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(1).putShort(seq.toShort()).putInt(0)
+                    reply.putInt(0)
+                    reply.putShort(dx.toShort()).putShort(dy.toShort())
+                    reply.put(ByteArray(16))
+                    sendBytes(reply.array())
+                }
+                44 -> { // QueryKeymap
+                    val reply = ByteBuffer.allocate(40).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(2)
+                    reply.put(ByteArray(32))
                     sendBytes(reply.array())
                 }
                 38 -> { // QueryPointer
@@ -551,6 +584,35 @@ class EmbeddedX11Server(
                 }
                 60 -> { // FreeGC
                     gcs.remove(bb.int)
+                }
+                62 -> { // CopyArea
+                    val srcDrawable = bb.int
+                    val dstDrawable = bb.int
+                    bb.int // gc
+                    val srcX = bb.short.toInt()
+                    val srcY = bb.short.toInt()
+                    val dstX = bb.short.toInt()
+                    val dstY = bb.short.toInt()
+                    val w = bb.short.toInt() and 0xFFFF
+                    val h = bb.short.toInt() and 0xFFFF
+                    val srcBmp = pixmaps[srcDrawable]
+                    val dstBmp = pixmaps[dstDrawable]
+                    if (srcBmp != null && w > 0 && h > 0) {
+                        val srcRect = Rect(srcX, srcY, srcX + w, srcY + h)
+                        if (dstBmp != null) {
+                            val dstRect = Rect(dstX, dstY, dstX + w, dstY + h)
+                            Canvas(dstBmp).drawBitmap(srcBmp, srcRect, dstRect, null)
+                        } else {
+                            val win = windows[dstDrawable]
+                            val ox = (win?.x ?: 0) + dstX
+                            val oy = (win?.y ?: 0) + dstY
+                            val dstRect = Rect(ox, oy, ox + w, oy + h)
+                            synchronized(fbLock) {
+                                fbCanvas.drawBitmap(srcBmp, srcRect, dstRect, null)
+                            }
+                            notifyFrameRendered()
+                        }
+                    }
                 }
                 70 -> { // PolyFillRectangle
                     val drawable = bb.int
@@ -610,6 +672,12 @@ class EmbeddedX11Server(
                     reply.put(ByteArray(23))
                     sendBytes(reply.array())
                 }
+                99 -> { // ListExtensions
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
                 101 -> { // GetKeyboardMapping
                     val count = dataByte.coerceAtLeast(1)
                     val symsPerCode = 2
@@ -617,6 +685,39 @@ class EmbeddedX11Server(
                     reply.put(1).put(symsPerCode.toByte()).putShort(seq.toShort())
                     reply.putInt(count * symsPerCode)
                     reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                103 -> { // GetKeyboardControl
+                    val reply = ByteBuffer.allocate(52).order(order)
+                    reply.put(1).put(1).putShort(seq.toShort()).putInt(5)
+                    reply.put(ByteArray(44))
+                    sendBytes(reply.array())
+                }
+                106 -> { // GetPointerControl
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(1).putShort(1).putShort(1)
+                    reply.put(ByteArray(18))
+                    sendBytes(reply.array())
+                }
+                108 -> { // GetScreenSaver
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                116 -> { // SetPointerMapping
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                117 -> { // GetPointerMapping
+                    val map = byteArrayOf(1, 2, 3)
+                    val reply = ByteBuffer.allocate(36).order(order)
+                    reply.put(1).put(map.size.toByte()).putShort(seq.toShort()).putInt(1)
+                    reply.put(ByteArray(24))
+                    reply.put(map).put(0)
                     sendBytes(reply.array())
                 }
                 119 -> { // GetModifierMapping
