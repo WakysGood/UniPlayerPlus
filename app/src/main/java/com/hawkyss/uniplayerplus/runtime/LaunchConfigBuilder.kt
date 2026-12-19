@@ -73,17 +73,25 @@ class LaunchConfigBuilder(private val filesDir: File) {
                     env["BOX64_DYNAREC_FASTNAN"] = "0"
                     env["BOX64_DYNAREC_FASTROUND"] = "0"
                     env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                    env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                    env["BOX64_DYNAREC_BIGBLOCK"] = "0"
                 }
                 "Rendimiento" -> {
                     env["BOX64_DYNAREC_SAFEFLAGS"] = "0"
                     env["BOX64_DYNAREC_FASTNAN"] = "1"
                     env["BOX64_DYNAREC_FASTROUND"] = "1"
                     env["BOX64_DYNAREC_BIGBLOCK"] = "2"
+                    if (detection.isUnityProject) {
+                        env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                    }
                 }
-                else -> { // Equilibrado
+                else -> { // Equilibrado (STRONGMEM=1 + WEAKBARRIER=1 evita deadlocks de IL2CPP/Mono en ARM64)
                     env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
                     env["BOX64_DYNAREC_FASTNAN"] = "1"
                     env["BOX64_DYNAREC_FASTROUND"] = "1"
+                    env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                    env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
                 }
             }
         } else {

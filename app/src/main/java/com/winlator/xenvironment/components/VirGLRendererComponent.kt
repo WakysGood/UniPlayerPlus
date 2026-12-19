@@ -199,6 +199,7 @@ class VirGLRendererComponent(
                     deadFds.clear()
                     for (fd in toRemove) {
                         val removed = activeClients.remove(fd) ?: continue
+                        onLog("Cliente VirGL GPU desconectado (fd=$fd).")
                         runCatching { destroyClient(removed.clientPtr) }
                         runCatching { removed.pfd.close() }
                     }

@@ -364,9 +364,16 @@ class EmbeddedContainerManager(private val context: Context) {
                 val unityExtraArgs = if (spec.detection.isUnityProject) {
                     val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
                     val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
-                    val base = listOf("-logFile", "-", "-screen-fullscreen", "0", "-screen-width", wStr, "-screen-height", hStr)
-                    // -force-glcore: Unity usa WGL/OpenGL Core directamente (opengl32 -> GLX -> Mesa),
-                    // evitando WineD3D D3D11, que no alcanza feature level 10_0/11_0 sobre VirGL.
+                    // -force-gfx-direct: evita deadlocks del hilo GfxDeviceWorker en Box64 + WineD3D/VirGL.
+                    // -popupwindow: ventana sin bordes en (0,0) ajustada a la resolución objetivo.
+                    val base = listOf(
+                        "-logFile", "-",
+                        "-force-gfx-direct",
+                        "-popupwindow",
+                        "-screen-fullscreen", "0",
+                        "-screen-width", wStr,
+                        "-screen-height", hStr
+                    )
                     if (forceGlCore) base + "-force-glcore" else base
                 } else {
                     emptyList()

@@ -463,7 +463,7 @@ class EmbeddedX11Server(
                         win.parentId = parent
                         win.x = x
                         win.y = y
-                        sendReparentNotifyEvent(wid, parent, x, y)
+                        notifyWindowOwnerAndSelf(wid) { it.sendReparentNotifyEvent(wid, parent, x, y) }
                     }
                 }
                 8 -> { // MapWindow
@@ -474,11 +474,13 @@ class EmbeddedX11Server(
                         inputFocusWindow = wid
                     }
                     onLog("X11 MapWindow wid=0x${wid.toString(16)} (${win?.width ?: 0}x${win?.height ?: 0})")
-                    sendMapNotifyEvent(wid)
-                    if (win != null) {
-                        sendConfigureNotifyEvent(win)
+                    notifyWindowOwnerAndSelf(wid) { c ->
+                        c.sendMapNotifyEvent(wid)
+                        if (win != null) {
+                            c.sendConfigureNotifyEvent(win)
+                        }
+                        c.sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
                     }
-                    sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
                 }
                 10 -> { // UnmapWindow
                     val wid = bb.int
@@ -489,11 +491,16 @@ class EmbeddedX11Server(
                     val mask = bb.short.toInt() and 0xFFFF
                     bb.short
                     val win = windows[wid] ?: return
+                    val oldW = win.width
+                    val oldH = win.height
                     if ((mask and 0x01) != 0 && bb.remaining() >= 4) win.x = bb.int
                     if ((mask and 0x02) != 0 && bb.remaining() >= 4) win.y = bb.int
                     if ((mask and 0x04) != 0 && bb.remaining() >= 4) win.width = bb.int.coerceAtLeast(1)
                     if ((mask and 0x08) != 0 && bb.remaining() >= 4) win.height = bb.int.coerceAtLeast(1)
-                    sendConfigureNotifyEvent(win)
+                    if ((win.width != oldW || win.height != oldH) && win.width >= 64 && win.height >= 64) {
+                        onLog("X11 ConfigureWindow wid=0x${wid.toString(16)} ${win.width}x${win.height} @(${win.x},${win.y})")
+                    }
+                    notifyWindowOwnerAndSelf(wid) { it.sendConfigureNotifyEvent(win) }
                 }
                 14 -> { // GetGeometry
                     val drawable = bb.int
@@ -822,7 +829,9 @@ class EmbeddedX11Server(
                     val h = bb.short.toInt() and 0xFFFF
                     val dstX = bb.short.toInt()
                     val dstY = bb.short.toInt()
-                    bb.get(); bb.get(); bb.short
+                    val leftPad = bb.get().toInt() and 0xFF
+                    val depth = bb.get().toInt() and 0xFF
+                    bb.short
                     val needed = w * h * 4
                     if (w > 0 && h > 0 && bb.remaining() >= needed) {
                         val baseOffset = bb.position()
@@ -856,6 +865,8 @@ class EmbeddedX11Server(
                                 frameDirty.set(true)
                             }
                         }
+                    } else if (w >= 64 && h >= 64 && firstPutImageLogged.compareAndSet(false, true)) {
+                        onLog("WARN X11 PutImage omitido (${w}x${h} fmt=$dataByte depth=$depth pad=$leftPad bytes=${bb.remaining()} < $needed)")
                     }
                 }
                 73 -> { // GetImage
@@ -1099,6 +1110,14 @@ class EmbeddedX11Server(
                         gc.background = (0xFF shl 24) or (value and 0x00FFFFFF)
                     }
                 }
+            }
+        }
+
+        private fun notifyWindowOwnerAndSelf(wid: Int, action: (ClientSession) -> Unit) {
+            action(this)
+            val ownerBase = wid and 0xFFE00000.toInt()
+            if (ownerBase != 0 && ownerBase != resourceIdBase) {
+                clients.firstOrNull { it.resourceIdBase == ownerBase }?.let { action(it) }
             }
         }
 
