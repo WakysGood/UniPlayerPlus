@@ -113,6 +113,7 @@ class GameSessionManager(context: Context) {
             appendLog("Selección automática: $autoSummary")
 
             val prefixDir = File(spec.prefixPath).apply { mkdirs() }
+            runtimeManager.installContainerPatternIfNeeded(prefixDir) { appendLog(it) }
             val envScriptFile = File(prefixDir, "launch_env.sh")
             envScriptFile.writeText(configBuilder.formatEnvScript(spec))
             envScriptFile.setExecutable(true, false)
@@ -155,6 +156,7 @@ class GameSessionManager(context: Context) {
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
                 environment()["DISPLAY"] = ":0"
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
+                environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
                 val loader64 = File(containerManager.nativeLibDir, "libproot-loader.so")

@@ -224,9 +224,10 @@ class EmbeddedContainerManager(private val context: Context) {
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
         val usrLibHost = File(effectiveRootfs, "usr/lib")
         val etcHost = File(effectiveRootfs, "etc")
+        val optHost = File(effectiveRootfs, "opt")
+        val usrHost = File(effectiveRootfs, "usr")
         if (usrLibHost.isDirectory) {
-            // Winlator glibc tiene --prefix=/data/data/com.winlator/files/rootfs:
-            // montar usr/lib y etc en esa ruta para que ld-linux encuentre libc.so.6 y ld.so.cache
+            // Winlator glibc/wine tienen --prefix=/data/data/com.winlator/files/rootfs
             args.add("-b")
             args.add("${usrLibHost.absolutePath}:/data/data/com.winlator/files/rootfs/lib")
         }
@@ -234,6 +235,19 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("-b")
             args.add("${etcHost.absolutePath}:/data/data/com.winlator/files/rootfs/etc")
         }
+        if (optHost.isDirectory) {
+            args.add("-b")
+            args.add("${optHost.absolutePath}:/data/data/com.winlator/files/rootfs/opt")
+        }
+        if (usrHost.isDirectory) {
+            args.add("-b")
+            args.add("${usrHost.absolutePath}:/data/data/com.winlator/files/rootfs/usr")
+        }
+        args.add("-b")
+        args.add("${tmpDir.absolutePath}:/data/data/com.winlator/files/rootfs/tmp")
+        args.add("-b")
+        args.add("${spec.prefixPath}:/data/data/com.winlator/files/rootfs/home/xuser/.wine")
+
         // Solo montar wineDir sobre /opt/wine si realmente contiene bin/wine (evita ocultar el Wine integrado del rootfs)
         if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
             args.add("-b")
@@ -250,6 +264,14 @@ class EmbeddedContainerManager(private val context: Context) {
         if (driverDir != null && !driverDir.absolutePath.startsWith(rootfsPrefix)) {
             args.add("-b")
             args.add("${driverDir.absolutePath}:/opt/driver")
+            val turnipLib = File(driverDir, "usr/lib/libvulkan_freedreno.so")
+            if (turnipLib.isFile) {
+                args.add("-b")
+                args.add("${turnipLib.absolutePath}:/data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so")
+            }
+        }
+        if (dxvkDir != null) {
+            installDxvkDllsIntoPrefix(dxvkDir, File(spec.prefixPath))
         }
 
         val wineBin = findBinaryInside(wineDir, listOf("bin/wine", "bin/wine64", "usr/bin/wine", "wine", "wine64"), "/opt/wine")
@@ -374,6 +396,24 @@ class EmbeddedContainerManager(private val context: Context) {
             wineExecutable = wineExecOk,
             box64Executable = box64ExecOk
         )
+    }
+
+    private fun installDxvkDllsIntoPrefix(dxvkDir: File, prefixDir: File) {
+        val windowsDir = File(prefixDir, "drive_c/windows")
+        if (!windowsDir.isDirectory) return
+        listOf("system32", "syswow64").forEach { archSub ->
+            val srcDir = File(dxvkDir, archSub)
+            val dstDir = File(windowsDir, archSub)
+            if (srcDir.isDirectory && dstDir.isDirectory) {
+                srcDir.listFiles()?.forEach { dll ->
+                    if (dll.isFile && dll.name.endsWith(".dll", ignoreCase = true)) {
+                        runCatching {
+                            dll.copyTo(File(dstDir, dll.name), overwrite = true)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun resolveNestedWineDir(dir: File?): File? {

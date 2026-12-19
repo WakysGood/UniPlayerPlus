@@ -136,6 +136,44 @@ class RuntimeManager(private val context: Context) {
     ): Result<Float> = reinstallEmbeddedContainer(onStatus).map { it.first }
 
     /**
+     * Si el prefijo Wine aún no tiene drive_c, extrae container_pattern.tzst en prefixDir
+     * y aplana la carpeta .wine/ si viene envuelta.
+     */
+    fun installContainerPatternIfNeeded(
+        prefixDir: File,
+        onStatus: (String) -> Unit = {}
+    ) {
+        val driveC = File(prefixDir, "drive_c")
+        if (driveC.isDirectory) return
+        if (!assetExists("$BUNDLED_WINLATOR_DIR/container_pattern.tzst")) return
+
+        val tempPattern = File(context.cacheDir, "bundled_container_pattern.tzst")
+        try {
+            onStatus("Inicializando prefijo Wine (container_pattern.tzst)...")
+            prefixDir.mkdirs()
+            copyAssetToFile("$BUNDLED_WINLATOR_DIR/container_pattern.tzst", tempPattern)
+            extractArchiveInto(tempPattern, prefixDir, prefixDir.canonicalPath)
+
+            val nestedWine = File(prefixDir, ".wine")
+            if (nestedWine.isDirectory) {
+                nestedWine.listFiles()?.forEach { child ->
+                    val dest = File(prefixDir, child.name)
+                    if (!dest.exists()) {
+                        child.renameTo(dest)
+                    }
+                }
+                if (nestedWine.listFiles().isNullOrEmpty()) {
+                    nestedWine.delete()
+                }
+            }
+        } catch (_: Exception) {
+            // Si falla, Wine creará el prefijo desde cero
+        } finally {
+            tempPattern.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
      * Limpia únicamente filesDir/container/rootfs y re-extrae en orden estricto:
      * 1) rootfs.tzst completo
      * 2) rootfs_patches.tzst encima (sin limpiar la carpeta)
