@@ -58,15 +58,29 @@ class RuntimeManager(private val context: Context) {
         return dir.exists() && (dir.listFiles()?.isNotEmpty() == true)
     }
 
-    fun hasValidRootfsShell(): Boolean {
-        val dir = File(File(context.filesDir, "container"), "rootfs")
-        val effective = resolveEffectiveRootfsDir(dir)
-        val candidates = listOf("bin/sh", "usr/bin/sh", "bin/bash", "usr/bin/bash")
-        return candidates.any { rel ->
-            val f = File(effective, rel)
+    fun isValidRootfsStructure(root: File = File(File(context.filesDir, "container"), "rootfs")): Boolean {
+        if (!root.exists()) return false
+        val effective = resolveEffectiveRootfsDir(root)
+        val hasLib = File(effective, "lib").let { it.isDirectory && it.listFiles()?.isNotEmpty() == true }
+        val hasUsrLib = File(effective, "usr/lib").let { it.isDirectory && it.listFiles()?.isNotEmpty() == true }
+        val hasLocale = File(effective, "bin/locale").exists() ||
+            File(effective, "usr/bin/locale").exists() ||
+            File(effective, "usr/bin/localedef").exists() ||
+            File(effective, "bin/localedef").exists()
+        val hasShell = findContainerShell(effective) != null
+        return hasLib || hasUsrLib || hasLocale || hasShell
+    }
+
+    fun findContainerShell(root: File = File(File(context.filesDir, "container"), "rootfs")): String? {
+        val effective = resolveEffectiveRootfsDir(root)
+        val candidates = listOf("/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash")
+        return candidates.firstOrNull { rel ->
+            val f = File(effective, rel.removePrefix("/"))
             f.exists() || isSymlink(f)
         }
     }
+
+    fun hasValidRootfsShell(): Boolean = findContainerShell() != null
 
     fun describeRootfsShellDiagnostics(): String {
         val dir = File(File(context.filesDir, "container"), "rootfs")
@@ -179,15 +193,14 @@ class RuntimeManager(private val context: Context) {
                 extractArchiveInto(tempPulse, pulseDir, pulseDir.canonicalPath)
             }
 
-            // 4) Verificar integridad de shell
-            onStatus("Verificando /bin/sh...")
-            if (!hasValidRootfsShell()) {
+            // 4) Verificar estructura real del rootfs (sin exigir /bin/sh para Winlator)
+            onStatus("Verificando estructura del contenedor...")
+            if (!isValidRootfsStructure(targetRootfs)) {
                 val diag = describeRootfsShellDiagnostics()
                 prefs.edit().putBoolean(KEY_BUNDLED_ROOTFS_INSTALLED, false).apply()
                 return@withContext Result.failure(
                     Exception(
-                        "Extracción incompleta: no se encontró /bin/sh, /usr/bin/sh, /bin/bash ni /usr/bin/bash " +
-                            "(${totalStats.summary()}). $diag"
+                        "Extracción incompleta o corrupta (${totalStats.summary()}). $diag"
                     )
                 )
             }
@@ -484,10 +497,10 @@ class RuntimeManager(private val context: Context) {
 
             // Si el archivo comprimido venía envuelto en una sola subcarpeta (ej. ubuntu-rootfs/bin), aplanar
             flattenSingleWrapperDirIfNeeded(targetRootfs)
-            if (!hasValidRootfsShell()) {
+            if (!isValidRootfsStructure(targetRootfs)) {
                 val diag = describeRootfsShellDiagnostics()
                 return@withContext Result.failure(
-                    Exception("Rootfs incompleto: no se encontró /bin/sh ni /usr/bin/sh. $diag")
+                    Exception("Rootfs incompleto o corrupto: no tiene estructura válida. $diag")
                 )
             }
             Result.success(calculateSizeMb(targetRootfs))

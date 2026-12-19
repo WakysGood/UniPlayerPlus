@@ -21,6 +21,15 @@ data class ContainerStatus(
         get() = isContainerReady && missingRuntimes.isEmpty()
 }
 
+data class ProotCommandResult(
+    val args: List<String>,
+    val mode: String,
+    val wineDir: File? = null,
+    val box64Dir: File? = null,
+    val wineBin: String? = null,
+    val box64Bin: String? = null
+)
+
 class EmbeddedContainerManager(private val context: Context) {
 
     private val runtimeManager = RuntimeManager(context)
@@ -78,13 +87,15 @@ class EmbeddedContainerManager(private val context: Context) {
             File(dir, "etc").exists()
     }
 
-    fun resolveShellBinary(root: File = resolveEffectiveRootfsDir()): String? {
-        val candidates = listOf("/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash")
-        return candidates.firstOrNull { rel ->
-            val file = File(root, rel.removePrefix("/"))
-            file.exists() || isSymlink(file)
-        }
+    fun findContainerShell(root: File = resolveEffectiveRootfsDir()): String? {
+        return runtimeManager.findContainerShell(root)
     }
+
+    fun isValidRootfsStructure(root: File = resolveEffectiveRootfsDir()): Boolean {
+        return runtimeManager.isValidRootfsStructure(root)
+    }
+
+    fun resolveShellBinary(root: File = resolveEffectiveRootfsDir()): String? = findContainerShell(root)
 
     fun describeMissingShellDiagnostics(root: File = resolveEffectiveRootfsDir()): String {
         val binEntries = File(root, "bin").listFiles()?.map { it.name }?.sorted()?.take(20)
@@ -110,19 +121,15 @@ class EmbeddedContainerManager(private val context: Context) {
         val hasLibAndroidShmem = File(nativeLibDir, "libandroid-shmem.so").exists()
         val hasLibXlorie = File(nativeLibDir, "libXlorie.so").exists()
         val effectiveRootfs = resolveEffectiveRootfsDir()
-        val hasRootfsFiles = effectiveRootfs.exists() && (effectiveRootfs.listFiles()?.isNotEmpty() == true)
-        val hasShell = hasRootfsFiles && resolveShellBinary(effectiveRootfs) != null
-        val hasRootfs = hasRootfsFiles && hasShell
+        val hasRootfs = isValidRootfsStructure(effectiveRootfs)
 
         val missingContainer = mutableListOf<String>()
         if (!hasProot) missingContainer.add("libproot.so (PRoot embebido)")
         if (!hasLibTalloc) missingContainer.add("libtalloc.so")
         if (!hasLibAndroidShmem) missingContainer.add("libandroid-shmem.so")
         if (!hasLibXlorie) missingContainer.add("libXlorie.so (servidor X11 embebido)")
-        if (!hasRootfsFiles) {
-            missingContainer.add("rootfs (filesDir/container/rootfs)")
-        } else if (!hasShell) {
-            missingContainer.add("shell (/bin/sh no encontrado en rootfs; re-extrae el contenedor base en Runtimes para recrear symlinks)")
+        if (!hasRootfs) {
+            missingContainer.add("rootfs (filesDir/container/rootfs vacío o incompleto)")
         }
 
         val installedTypes = runtimeManager.listRuntimes()
@@ -147,10 +154,27 @@ class EmbeddedContainerManager(private val context: Context) {
      * Construye el comando autónomo de PRoot sin depender de Termux ni Termux:X11 externos.
      */
     fun buildStandaloneProotCommand(spec: LaunchSpec, gameFolder: String): List<String> {
+        return buildStandaloneProotCommandDetailed(
+            spec = spec,
+            gameFolder = gameFolder,
+            runtimes = runtimeManager.listRuntimes()
+        ).args
+    }
+
+    /**
+     * Construye el comando PRoot compatible tanto con rootfs Linux estándar (con /bin/sh)
+     * como con rootfs mínimos de Winlator 11.3 (sin /bin/sh), montando Wine/Box64 en /opt/.
+     */
+    fun buildStandaloneProotCommandDetailed(
+        spec: LaunchSpec,
+        gameFolder: String,
+        runtimes: List<RuntimePackage>
+    ): ProotCommandResult {
         val prootBinary = resolveProotBinary()?.absolutePath
             ?: File(nativeLibDir, "libproot.so").absolutePath
         val effectiveRootfs = resolveEffectiveRootfsDir()
-        val shellBinary = resolveShellBinary(effectiveRootfs) ?: "/bin/sh"
+        val rootfsShell = findContainerShell(effectiveRootfs)
+        val androidShell = File("/system/bin/sh").takeIf { it.exists() && it.canExecute() }
 
         val args = mutableListOf(
             prootBinary,
@@ -170,7 +194,30 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("$gameFolder:/mnt/game")
         }
 
-        val defaultPath = DEFAULT_PROOT_PATH
+        val wineDir = runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() }
+            ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
+        val box64Dir = runtimes.firstOrNull { it.type == RuntimeType.BOX64 && it.installed && !it.extractedPath.isNullOrBlank() }
+            ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
+
+        val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
+        if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
+            args.add("-b")
+            args.add("${wineDir.absolutePath}:/opt/wine")
+        }
+        if (box64Dir != null && !box64Dir.absolutePath.startsWith(rootfsPrefix)) {
+            args.add("-b")
+            args.add("${box64Dir.absolutePath}:/opt/box64")
+        }
+
+        val wineBin = findBinaryInside(wineDir, listOf("bin/wine", "bin/wine64", "wine", "wine64"), "/opt/wine")
+            ?: findBinaryInside(effectiveRootfs, listOf("usr/bin/wine", "bin/wine", "opt/wine/bin/wine"), "")
+        val box64Bin = findBinaryInside(box64Dir, listOf("bin/box64", "usr/bin/box64", "box64"), "/opt/box64")
+            ?: findBinaryInside(effectiveRootfs, listOf("usr/local/bin/box64", "usr/bin/box64", "bin/box64"), "")
+
+        val defaultPath = buildString {
+            append("/opt/wine/bin:/opt/box64/bin:/opt/box64:")
+            append(DEFAULT_PROOT_PATH)
+        }
         val envExports = buildList {
             add("export PATH=\"$defaultPath\"")
             add("export HOME=\"/root\"")
@@ -191,26 +238,60 @@ class EmbeddedContainerManager(private val context: Context) {
         }
         val shellCommand = "$envExports$saveLinkCmd; ${spec.command}"
 
-        val envBinary = listOf("/usr/bin/env", "/bin/env").firstOrNull { rel ->
-            val file = File(effectiveRootfs, rel.removePrefix("/"))
-            file.exists() || isSymlink(file)
-        }
-
-        args.addAll(
-            if (envBinary != null) {
-                listOf(
-                    "-w", "/mnt/game",
-                    envBinary, "PATH=$defaultPath",
-                    shellBinary, "-c", shellCommand
-                )
-            } else {
-                listOf(
-                    "-w", "/mnt/game",
-                    shellBinary, "-c", shellCommand
+        val mode: String
+        when {
+            rootfsShell != null -> {
+                mode = "shell=rootfs ($rootfsShell)"
+                val envBinary = listOf("/usr/bin/env", "/bin/env").firstOrNull { rel ->
+                    val file = File(effectiveRootfs, rel.removePrefix("/"))
+                    file.exists() || isSymlink(file)
+                }
+                args.addAll(
+                    if (envBinary != null) {
+                        listOf("-w", "/mnt/game", envBinary, "PATH=$defaultPath", rootfsShell, "-c", shellCommand)
+                    } else {
+                        listOf("-w", "/mnt/game", rootfsShell, "-c", shellCommand)
+                    }
                 )
             }
+            androidShell != null -> {
+                mode = "shell=/system/bin/sh"
+                args.add("-b")
+                args.add("/system/bin/sh:/bin/sh")
+                args.addAll(listOf("-w", "/mnt/game", "/bin/sh", "-c", shellCommand))
+            }
+            else -> {
+                mode = "shell=direct-exec"
+                val gameExe = "/mnt/game/${spec.detection.executableName}"
+                val directCmd = when {
+                    box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe)
+                    wineBin != null -> listOf("-w", "/mnt/game", wineBin, gameExe)
+                    box64Bin != null -> listOf("-w", "/mnt/game", box64Bin, gameExe)
+                    else -> listOf("-w", "/mnt/game", gameExe)
+                }
+                args.addAll(directCmd)
+            }
+        }
+
+        return ProotCommandResult(
+            args = args,
+            mode = mode,
+            wineDir = wineDir,
+            box64Dir = box64Dir,
+            wineBin = wineBin,
+            box64Bin = box64Bin
         )
-        return args
+    }
+
+    private fun findBinaryInside(baseDir: File?, relativeCandidates: List<String>, containerMount: String): String? {
+        if (baseDir == null || !baseDir.isDirectory) return null
+        for (rel in relativeCandidates) {
+            val candidate = File(baseDir, rel)
+            if (candidate.exists() || isSymlink(candidate)) {
+                return if (containerMount.isNotBlank()) "$containerMount/$rel" else "/$rel"
+            }
+        }
+        return null
     }
 
     companion object {

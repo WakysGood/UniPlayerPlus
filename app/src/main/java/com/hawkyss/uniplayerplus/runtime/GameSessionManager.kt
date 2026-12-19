@@ -37,8 +37,8 @@ class GameSessionManager(context: Context) {
 
     suspend fun ensureBundledContainerIfNeeded(): Result<Float>? {
         if (runtimeManager.isRootfsInstalled()) {
-            if (containerManager.resolveShellBinary() == null) {
-                appendLog("WARN: rootfs existente sin /bin/sh (faltan symlinks). Re-extrae el contenedor base en Runtimes.")
+            if (!runtimeManager.isValidRootfsStructure()) {
+                appendLog("WARN: rootfs existente vacío o corrupto. Re-extrae el contenedor base en Runtimes.")
                 appendLog("DIAG: ${containerManager.describeMissingShellDiagnostics()}")
             }
             return null
@@ -101,21 +101,19 @@ class GameSessionManager(context: Context) {
             appendLog("Prefijo Wine preparado: ${prefixDir.absolutePath}")
             appendLog("Script generado: ${envScriptFile.absolutePath}")
 
-            val prootCommand = containerManager.buildStandaloneProotCommand(
+            val prootResult = containerManager.buildStandaloneProotCommandDetailed(
                 spec = spec,
-                gameFolder = spec.detection.resolvedFolder ?: game.folderPath
+                gameFolder = spec.detection.resolvedFolder ?: game.folderPath,
+                runtimes = runtimes
             )
-            appendLog("Comando PRoot standalone listo (${prootCommand.size} args).")
+            val prootCommand = prootResult.args
+            appendLog("Modo PRoot: ${prootResult.mode}")
+            appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"}")
+            appendLog("Box64 dir: ${prootResult.box64Dir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.box64Bin ?: "(no encontrado)"}")
+            appendLog("Comando PRoot completo (${prootCommand.size} args): ${prootCommand.joinToString(" ")}")
 
             val missingContainer = status.missingContainerComponents
             val missingRuntimes = status.missingRuntimes
-
-            if (containerManager.resolveShellBinary() == null) {
-                appendLog("ERROR: /bin/sh no encontrado dentro del rootfs.")
-                appendLog("DIAG: ${containerManager.describeMissingShellDiagnostics()}")
-            } else {
-                appendLog("Shell detectado en rootfs: ${containerManager.resolveShellBinary()}")
-            }
 
             if (missingContainer.isNotEmpty() || missingRuntimes.isNotEmpty()) {
                 missingContainer.forEach { appendLog("CONTENEDOR FALTANTE: $it") }
@@ -131,7 +129,7 @@ class GameSessionManager(context: Context) {
                 environment().putAll(spec.environmentVariables)
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
-                environment()["PATH"] = EmbeddedContainerManager.DEFAULT_PROOT_PATH
+                environment()["PATH"] = "/opt/wine/bin:/opt/box64/bin:/opt/box64:${EmbeddedContainerManager.DEFAULT_PROOT_PATH}"
                 environment()["HOME"] = "/root"
                 environment()["TMPDIR"] = "/tmp"
                 environment()["LANG"] = "en_US.UTF-8"

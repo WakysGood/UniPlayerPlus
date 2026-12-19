@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
@@ -54,10 +55,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.hawkyss.uniplayerplus.runtime.RuntimeManager
 import com.hawkyss.uniplayerplus.runtime.RuntimePackage
 import com.hawkyss.uniplayerplus.runtime.RuntimeType
@@ -72,13 +79,14 @@ fun RuntimesScreen(
     onNavigateBack: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val runtimeManager = remember(context) { RuntimeManager(context) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
     var rootfsInstalled by remember { mutableStateOf(runtimeManager.isRootfsInstalled()) }
-    var rootfsValidShell by remember { mutableStateOf(runtimeManager.hasValidRootfsShell()) }
+    var rootfsValid by remember { mutableStateOf(runtimeManager.isValidRootfsStructure()) }
     var rootfsSizeMb by remember { mutableStateOf(runtimeManager.getRootfsSizeMb()) }
     val hasBundledContainer = remember(runtimeManager) { runtimeManager.hasBundledBaseContainer() }
     var showAddMenuDialog by remember { mutableStateOf(false) }
@@ -87,6 +95,9 @@ fun RuntimesScreen(
     var urlDialogInitialType by remember { mutableStateOf(RuntimeType.WINE) }
     var pendingImportType by remember { mutableStateOf<RuntimeType?>(null) }
     var downloadErrorDialog by remember { mutableStateOf<Pair<RuntimeType, String>?>(null) }
+    var reloadErrorDialog by remember { mutableStateOf<String?>(null) }
+    var rootfsNeedsReload by remember { mutableStateOf(false) }
+    var failedRuntimeIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     var isBusy by remember { mutableStateOf(false) }
     var busyStatus by remember { mutableStateOf("") }
@@ -94,7 +105,7 @@ fun RuntimesScreen(
 
     fun refreshRootfsStatus() {
         rootfsInstalled = runtimeManager.isRootfsInstalled()
-        rootfsValidShell = runtimeManager.hasValidRootfsShell()
+        rootfsValid = runtimeManager.isValidRootfsStructure()
         rootfsSizeMb = runtimeManager.getRootfsSizeMb()
     }
 
@@ -217,12 +228,15 @@ fun RuntimesScreen(
             refreshRootfsStatus()
             result.fold(
                 onSuccess = { (sizeMb, stats) ->
+                    rootfsNeedsReload = false
                     showMessage(
                         "Contenedor base listo (${String.format(Locale.US, "%.1f MB", sizeMb)} · ${stats.summary()})"
                     )
                 },
                 onFailure = { err ->
-                    showMessage("Error rootfs: ${err.message ?: "falló la extracción"}")
+                    rootfsNeedsReload = true
+                    val msg = err.message ?: "falló la extracción"
+                    reloadErrorDialog = "Error al recargar contenedor base (rootfs):\n\n$msg"
                 }
             )
         }
@@ -243,11 +257,14 @@ fun RuntimesScreen(
             busyStatus = ""
             result.fold(
                 onSuccess = { (updatedPkg, stats) ->
+                    failedRuntimeIds = failedRuntimeIds - pkg.id
                     runtimes = runtimeManager.listRuntimes()
                     showMessage("Recargado ${updatedPkg.name} (${stats.summary()})")
                 },
                 onFailure = { err ->
-                    showMessage("Error al recargar: ${err.message ?: "no disponible"}")
+                    failedRuntimeIds = failedRuntimeIds + pkg.id
+                    val msg = err.message ?: "no disponible"
+                    reloadErrorDialog = "Error al recargar ${pkg.name} (${pkg.type.displayName}):\n\n$msg"
                 }
             )
         }
@@ -413,7 +430,8 @@ fun RuntimesScreen(
                 item(key = "card_rootfs") {
                     RootfsCard(
                         installed = rootfsInstalled,
-                        hasValidShell = rootfsValidShell,
+                        hasValidShell = rootfsValid,
+                        showReloadButton = rootfsInstalled && (!rootfsValid || rootfsNeedsReload),
                         sizeMb = rootfsSizeMb,
                         hasBundledContainer = hasBundledContainer,
                         isBusy = isBusy,
@@ -440,8 +458,13 @@ fun RuntimesScreen(
                             )
                         }
                         items(itemsForType, key = { it.id }) { pkg ->
+                            val extractedBroken = !pkg.extractedPath.isNullOrBlank() &&
+                                java.io.File(pkg.extractedPath).let { !it.exists() || it.listFiles().isNullOrEmpty() }
+                            val needsReload = pkg.installed && (pkg.id in failedRuntimeIds || extractedBroken) &&
+                                (!pkg.bundledAssetPath.isNullOrBlank() || !pkg.localPath.isNullOrBlank())
                             RuntimeCard(
                                 pkg = pkg,
+                                showReloadButton = needsReload,
                                 isBusy = isBusy,
                                 onDownload = { startDownload(pkg) },
                                 onReload = { startReextractRuntime(pkg) },
@@ -551,6 +574,62 @@ fun RuntimesScreen(
         )
     }
 
+    // Diálogo de error de recarga con botón para copiar log completo
+    reloadErrorDialog?.let { errorLog ->
+        AlertDialog(
+            onDismissRequest = { reloadErrorDialog = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            titleContentColor = MaterialTheme.colorScheme.onSurface,
+            textContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            title = { Text("Error al recargar") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.background)
+                        .verticalScroll(rememberScrollState())
+                        .padding(10.dp)
+                ) {
+                    Text(
+                        text = errorLog,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        lineHeight = 15.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(errorLog))
+                        reloadErrorDialog = null
+                        showMessage("Log copiado al portapapeles")
+                    },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Copiar log")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { reloadErrorDialog = null }) {
+                    Text("Cerrar", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        )
+    }
+
     // Diálogo de error con acceso rápido a URL manual
     downloadErrorDialog?.let { (failedType, errorMessage) ->
         AlertDialog(
@@ -637,6 +716,7 @@ fun RuntimesScreen(
 private fun RootfsCard(
     installed: Boolean,
     hasValidShell: Boolean,
+    showReloadButton: Boolean,
     sizeMb: Float,
     hasBundledContainer: Boolean,
     isBusy: Boolean,
@@ -682,7 +762,7 @@ private fun RootfsCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     val statusText = when {
                         !installed -> "No instalado"
-                        !hasValidShell -> "Incompleto — falta /bin/sh"
+                        !hasValidShell -> "Incompleto / corrupto"
                         else -> "Instalado"
                     }
                     val statusColor = when {
@@ -698,12 +778,12 @@ private fun RootfsCard(
                 }
             }
             if (installed) {
-                if (hasBundledContainer) {
+                if (hasBundledContainer && showReloadButton) {
                     IconButton(onClick = onReload, enabled = !isBusy) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Recargar rootfs",
-                            tint = if (!hasValidShell) UniWarning else MaterialTheme.colorScheme.onSurfaceVariant
+                            tint = UniWarning
                         )
                     }
                 }
@@ -934,6 +1014,7 @@ private fun DownloadFromUrlDialog(
 @Composable
 private fun RuntimeCard(
     pkg: RuntimePackage,
+    showReloadButton: Boolean,
     isBusy: Boolean,
     onDownload: () -> Unit,
     onReload: () -> Unit,
@@ -979,12 +1060,12 @@ private fun RuntimeCard(
             }
         }
         if (pkg.installed) {
-            if (!pkg.bundledAssetPath.isNullOrBlank() || !pkg.localPath.isNullOrBlank()) {
+            if (showReloadButton) {
                 IconButton(onClick = onReload, enabled = !isBusy) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Recargar runtime",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = UniWarning
                     )
                 }
             }
