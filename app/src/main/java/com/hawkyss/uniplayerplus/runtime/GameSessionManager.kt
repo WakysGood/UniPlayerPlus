@@ -133,6 +133,15 @@ class GameSessionManager(context: Context) {
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/opt/wine/lib:/opt/wine/lib64"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
+                val loader64 = File(containerManager.nativeLibDir, "libproot-loader.so")
+                if (loader64.exists()) {
+                    environment()["PROOT_LOADER"] = loader64.absolutePath
+                }
+                val loader32 = File(containerManager.nativeLibDir, "libproot-loader32.so")
+                if (loader32.exists()) {
+                    environment()["PROOT_LOADER_32"] = loader32.absolutePath
+                }
+                environment()["PROOT_NO_SECCOMP"] = "1"
                 environment()["PATH"] = "/opt/wine/bin:/opt/box64/usr/local/bin:/opt/box64/bin:/opt/box64:${EmbeddedContainerManager.DEFAULT_PROOT_PATH}"
                 environment()["HOME"] = "/root"
                 environment()["TMPDIR"] = "/tmp"

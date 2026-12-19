@@ -75,6 +75,8 @@ android {
             useLegacyPackaging = true
             doNotStrip += [
                 "**/libproot.so",
+                "**/libproot-loader.so",
+                "**/libproot-loader32.so",
                 "**/libXlorie.so",
                 "**/libtalloc.so",
                 "**/libandroid-shmem.so",

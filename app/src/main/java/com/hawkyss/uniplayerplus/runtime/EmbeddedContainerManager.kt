@@ -203,11 +203,6 @@ class EmbeddedContainerManager(private val context: Context) {
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
 
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
-        // Vincular el rootfs en la ruta hardcoded de Winlator para que PT_INTERP de box64
-        // (/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1) exista dentro de PRoot
-        args.add("-b")
-        args.add("${effectiveRootfs.absolutePath}:/data/data/com.winlator/files/rootfs")
-
         // Solo montar wineDir sobre /opt/wine si realmente contiene bin/wine (evita ocultar el Wine integrado del rootfs)
         if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
             args.add("-b")
