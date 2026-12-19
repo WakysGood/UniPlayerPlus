@@ -26,6 +26,16 @@ enum class SessionState(val label: String) {
 
 class GameSessionManager(context: Context) {
 
+    companion object {
+        /**
+         * Extensiones que WineD3D exige para anunciar feature level 10_0 (Unity D3D11 lo necesita como
+         * mínimo). Se fuerzan en Mesa porque el host GLES suele carecer de ellas; su ausencia solo
+         * afecta al clamp del depth bias / codificación de bits, sin romper el renderizado.
+         */
+        const val D3D10_REQUIRED_GL_EXTENSIONS =
+            "GL_ARB_polygon_offset_clamp GL_EXT_polygon_offset_clamp GL_ARB_shader_bit_encoding"
+    }
+
     private val filesDir: File = context.filesDir
     private val runtimeManager = RuntimeManager(context)
     private val containerManager = EmbeddedContainerManager(context)
@@ -152,7 +162,7 @@ class GameSessionManager(context: Context) {
             // WineD3D sobre VirGL (host GLES) no expone feature level D3D10/11 -> Unity aborta con
             // "InitializeEngineGraphics failed". Usar OpenGL Core de Unity directamente en ese caso.
             val gameKey = game.folderPath
-            val forceGlCore = spec.detection.isUnityProject && (useVirgl || gameKey in glCoreFallbackGames)
+            val forceGlCore = spec.detection.isUnityProject && gameKey in glCoreFallbackGames
             val prootResult = containerManager.buildStandaloneProotCommandDetailed(
                 spec = spec,
                 gameFolder = spec.detection.resolvedFolder ?: game.folderPath,
@@ -230,11 +240,16 @@ class GameSessionManager(context: Context) {
                     environment()["TU_DEBUG"] = "noconform"
                     environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
                     environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
+                    environment()["MESA_EXTENSION_OVERRIDE"] = D3D10_REQUIRED_GL_EXTENSIONS
                 } else {
                     environment()["GALLIUM_DRIVER"] = "virpipe"
                     environment()["VIRGL_SERVER_PATH"] = "/tmp/.virgl_server"
                     environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
                     environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
+                    // Los drivers GLES de Android (Mali, PowerVR, Xclipse...) no suelen exponer
+                    // EXT_polygon_offset_clamp; sin ella WineD3D limita el adaptador a feature level 9_3
+                    // y d3d11 falla ("None of the requested D3D feature levels is supported").
+                    environment()["MESA_EXTENSION_OVERRIDE"] = D3D10_REQUIRED_GL_EXTENSIONS
                 }
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
@@ -264,6 +279,15 @@ class GameSessionManager(context: Context) {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
                             appendLog(line)
+                            if (forceGlCore && line.contains("was not built from editor")) {
+                                // El juego no incluye shaders OpenGL: no volver a forzar GLCore.
+                                glCoreFallbackGames.remove(gameKey)
+                                appendLog("Este juego solo incluye shaders Direct3D: OpenGL Core no es viable. " +
+                                    "Se usará Direct3D 11 en el próximo inicio.")
+                            }
+                            if (line.contains("None of the requested D3D feature levels")) {
+                                appendLog("DIAG: el driver GL expuesto no alcanza feature level D3D10/11 en WineD3D.")
+                            }
                             if (!forceGlCore && !glCoreRetryScheduled &&
                                 line.contains("InitializeEngineGraphics failed")
                             ) {
