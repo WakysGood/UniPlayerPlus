@@ -1019,11 +1019,8 @@ class RuntimeManager(private val context: Context) {
                         }
                     }
                     files++
-                    if ((entry.mode and 0b001_001_001) != 0) {
-                        try {
-                            outFile.setExecutable(true, false)
-                        } catch (_: Exception) {
-                        }
+                    if (shouldBeExecutable(safeRelative, entry.mode)) {
+                        applyExecutablePermissions(outFile)
                     }
                 }
             } catch (_: Exception) {
@@ -1063,6 +1060,33 @@ class RuntimeManager(private val context: Context) {
             }
         }
         return normalized.joinToString("/")
+    }
+
+    private fun shouldBeExecutable(relativePath: String, mode: Int): Boolean {
+        if ((mode and 0b001_001_001) != 0) return true
+        val lower = relativePath.lowercase()
+        val fileName = lower.substringAfterLast("/")
+        return lower.startsWith("bin/") ||
+            lower.startsWith("sbin/") ||
+            lower.contains("/bin/") ||
+            lower.contains("/sbin/") ||
+            fileName == "box64" ||
+            fileName == "wine" ||
+            fileName == "wine64" ||
+            fileName == "wineserver" ||
+            fileName == "wineboot" ||
+            fileName == "ld-linux-aarch64.so.1"
+    }
+
+    private fun applyExecutablePermissions(file: File) {
+        try {
+            Os.chmod(file.absolutePath, 493) // 0755 octal
+        } catch (_: Exception) {
+        }
+        try {
+            file.setExecutable(true, false)
+        } catch (_: Exception) {
+        }
     }
 
     private fun isSymlink(file: File): Boolean {

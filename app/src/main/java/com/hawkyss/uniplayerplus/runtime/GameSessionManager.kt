@@ -108,8 +108,8 @@ class GameSessionManager(context: Context) {
             )
             val prootCommand = prootResult.args
             appendLog("Modo PRoot: ${prootResult.mode}")
-            appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"}")
-            appendLog("Box64 dir: ${prootResult.box64Dir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.box64Bin ?: "(no encontrado)"}")
+            appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"} | exec=${prootResult.wineExecutable}")
+            appendLog("Box64 dir: ${prootResult.box64Dir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.box64Bin ?: "(no encontrado)"} | exec=${prootResult.box64Executable}")
             appendLog("Comando PRoot completo (${prootCommand.size} args): ${prootCommand.joinToString(" ")}")
 
             val missingContainer = status.missingContainerComponents

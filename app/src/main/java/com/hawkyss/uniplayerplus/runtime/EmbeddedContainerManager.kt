@@ -27,7 +27,9 @@ data class ProotCommandResult(
     val wineDir: File? = null,
     val box64Dir: File? = null,
     val wineBin: String? = null,
-    val box64Bin: String? = null
+    val box64Bin: String? = null,
+    val wineExecutable: Boolean = false,
+    val box64Executable: Boolean = false
 )
 
 class EmbeddedContainerManager(private val context: Context) {
@@ -214,6 +216,21 @@ class EmbeddedContainerManager(private val context: Context) {
         val box64Bin = findBinaryInside(box64Dir, listOf("usr/local/bin/box64", "usr/bin/box64", "bin/box64", "box64"), "/opt/box64")
             ?: findBinaryInside(effectiveRootfs, listOf("usr/local/bin/box64", "usr/bin/box64", "bin/box64"), "")
 
+        // Asegurar permisos de ejecución (0755) en binarios críticos antes de ejecutar PRoot
+        // (ej. Winlator almacena box64 con modo 0644 dentro de box64-0.4.4.tzst)
+        ensureExecutable(File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1"))
+        ensureExecutable(File(effectiveRootfs, "lib/ld-linux-aarch64.so.1"))
+        ensureExecutablesInDir(File(effectiveRootfs, "opt/wine/bin"))
+        wineDir?.let { ensureExecutablesInDir(File(it, "bin")) }
+        box64Dir?.let { ensureExecutablesInDir(File(it, "usr/local/bin")) }
+        box64Dir?.let { ensureExecutablesInDir(File(it, "usr/bin")) }
+        box64Dir?.let { ensureExecutablesInDir(File(it, "bin")) }
+
+        val hostWineFile = resolveHostBinary(wineBin, wineDir, effectiveRootfs, "/opt/wine")
+        val hostBox64File = resolveHostBinary(box64Bin, box64Dir, effectiveRootfs, "/opt/box64")
+        val wineExecOk = ensureExecutable(hostWineFile)
+        val box64ExecOk = ensureExecutable(hostBox64File)
+
         val defaultPath = buildString {
             append("/opt/wine/bin:/opt/box64/usr/local/bin:/opt/box64/bin:/opt/box64:")
             append(DEFAULT_PROOT_PATH)
@@ -284,8 +301,44 @@ class EmbeddedContainerManager(private val context: Context) {
             wineDir = wineDir,
             box64Dir = box64Dir,
             wineBin = wineBin,
-            box64Bin = box64Bin
+            box64Bin = box64Bin,
+            wineExecutable = wineExecOk,
+            box64Executable = box64ExecOk
         )
+    }
+
+    private fun resolveHostBinary(
+        containerPath: String?,
+        mountedDir: File?,
+        rootfs: File,
+        mountPoint: String
+    ): File? {
+        if (containerPath.isNullOrBlank()) return null
+        return if (mountedDir != null && containerPath.startsWith("$mountPoint/")) {
+            File(mountedDir, containerPath.removePrefix("$mountPoint/"))
+        } else {
+            File(rootfs, containerPath.removePrefix("/"))
+        }
+    }
+
+    private fun ensureExecutablesInDir(dir: File) {
+        if (!dir.isDirectory) return
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile) ensureExecutable(f)
+        }
+    }
+
+    private fun ensureExecutable(file: File?): Boolean {
+        if (file == null || !file.exists()) return false
+        try {
+            Os.chmod(file.absolutePath, 493) // 0755 octal
+        } catch (_: Exception) {
+        }
+        try {
+            file.setExecutable(true, false)
+        } catch (_: Exception) {
+        }
+        return file.canExecute()
     }
 
     private fun findBinaryInside(baseDir: File?, relativeCandidates: List<String>, containerMount: String): String? {
