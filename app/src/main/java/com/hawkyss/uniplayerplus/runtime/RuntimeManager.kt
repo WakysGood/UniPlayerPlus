@@ -179,6 +179,52 @@ class RuntimeManager(private val context: Context) {
     }
 
     /**
+     * Configura las unidades dosdevices (c:, d: -> /mnt/game, z: -> /) y desactiva
+     * Managed/Decorated en user.reg para que winex11.drv mapee ventanas de inmediato
+     * sin esperar a un Window Manager externo.
+     */
+    fun ensurePrefixDrivesAndX11Config(
+        prefixDir: File,
+        onLog: (String) -> Unit = {}
+    ) {
+        val dosDevicesDir = File(prefixDir, "dosdevices").apply { mkdirs() }
+        val driveTargets = linkedMapOf(
+            "c:" to "../drive_c",
+            "d:" to "/mnt/game",
+            "z:" to "/"
+        )
+        driveTargets.forEach { (drive, target) ->
+            val linkFile = File(dosDevicesDir, drive)
+            runCatching { Os.remove(linkFile.absolutePath) }
+            runCatching { linkFile.delete() }
+            try {
+                Os.symlink(target, linkFile.absolutePath)
+            } catch (e: Exception) {
+                onLog("WARN: No se pudo crear enlace $drive -> $target: ${e.message}")
+            }
+        }
+        onLog("Unidades Wine listas: C:=../drive_c, D:=/mnt/game, Z:=/")
+
+        // Asegurar Managed=N y Decorated=N en user.reg para mapeo directo en EmbeddedX11Server
+        val userReg = File(prefixDir, "user.reg")
+        if (userReg.isFile) {
+            runCatching {
+                val content = userReg.readText()
+                if (!content.contains("[Software\\\\Wine\\\\X11 Driver]", ignoreCase = true)) {
+                    userReg.appendText(
+                        "\n[Software\\\\Wine\\\\X11 Driver]\n" +
+                            "\"Managed\"=\"N\"\n" +
+                            "\"Decorated\"=\"N\"\n" +
+                            "\"GrabFullscreen\"=\"N\"\n" +
+                            "\"UseTakeFocus\"=\"N\"\n"
+                    )
+                    onLog("Registro Wine actualizado: X11 Driver Managed=N, Decorated=N")
+                }
+            }
+        }
+    }
+
+    /**
      * Limpia únicamente filesDir/container/rootfs y re-extrae en orden estricto:
      * 1) rootfs.tzst completo
      * 2) rootfs_patches.tzst encima (sin limpiar la carpeta)

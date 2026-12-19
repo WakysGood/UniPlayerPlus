@@ -126,6 +126,7 @@ class GameSessionManager(context: Context) {
 
             val prefixDir = File(spec.prefixPath).apply { mkdirs() }
             runtimeManager.installContainerPatternIfNeeded(prefixDir) { appendLog(it) }
+            runtimeManager.ensurePrefixDrivesAndX11Config(prefixDir) { appendLog(it) }
             val envScriptFile = File(prefixDir, "launch_env.sh")
             envScriptFile.writeText(configBuilder.formatEnvScript(spec))
             envScriptFile.setExecutable(true, false)
@@ -180,7 +181,7 @@ class GameSessionManager(context: Context) {
             val glBackendLabel = if (hasAdrenoGpu) {
                 "zink + Turnip (Adreno /dev/kgsl-3d0)"
             } else {
-                "softpipe (OpenGL por software compatible universal)"
+                "softpipe (kgsl exists=${kgslDevice.exists()}, canRead=${kgslDevice.canRead()})"
             }
             appendLog("Renderizador OpenGL: $glBackendLabel")
 

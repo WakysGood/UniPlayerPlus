@@ -354,7 +354,12 @@ class EmbeddedContainerManager(private val context: Context) {
                 } else {
                     "shell=direct-exec"
                 }
-                val gameExe = "/mnt/game/${spec.detection.executableName}"
+                val hasMountedGameFolder = gameFolder.isNotBlank() && File(gameFolder).isDirectory
+                val gameExe = if (hasMountedGameFolder && wineBin != null) {
+                    "D:\\${spec.detection.executableName}"
+                } else {
+                    "/mnt/game/${spec.detection.executableName}"
+                }
                 val unityExtraArgs = if (spec.detection.isUnityProject) {
                     val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
                     val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
@@ -389,7 +394,12 @@ class EmbeddedContainerManager(private val context: Context) {
             }
             else -> {
                 mode = "shell=direct-exec"
-                val gameExe = "/mnt/game/${spec.detection.executableName}"
+                val hasMountedGameFolder = gameFolder.isNotBlank() && File(gameFolder).isDirectory
+                val gameExe = if (hasMountedGameFolder && wineBin != null) {
+                    "D:\\${spec.detection.executableName}"
+                } else {
+                    "/mnt/game/${spec.detection.executableName}"
+                }
                 args.addAll(listOf("-w", "/mnt/game", gameExe))
             }
         }

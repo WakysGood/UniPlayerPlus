@@ -559,13 +559,26 @@ class EmbeddedX11Server(
                     val byteCount = numUnits * (format / 8).coerceAtLeast(1)
                     val data = ByteArray(byteCount.coerceAtMost(bb.remaining()))
                     bb.get(data)
-                    windows[wid]?.properties?.put(prop, XProperty(type, format, data))
+                    val win = windows[wid]
+                    win?.properties?.put(prop, XProperty(type, format, data))
                     val propName = atomNames[prop]
                     if ((prop == 39 || propName == "_NET_WM_NAME") && data.isNotEmpty()) {
                         val title = String(data, Charsets.UTF_8).trim('\u0000', ' ')
                         if (title.isNotBlank()) {
                             onLog("X11 título ventana wid=0x${wid.toString(16)}: \"$title\"")
                         }
+                    }
+                    if (win != null && (win.eventMask and 0x00400000) != 0) {
+                        sendPropertyNotifyEvent(wid, prop, state = 0)
+                    }
+                }
+                19 -> { // DeleteProperty
+                    val wid = bb.int
+                    val prop = bb.int
+                    val win = windows[wid]
+                    win?.properties?.remove(prop)
+                    if (win != null && (win.eventMask and 0x00400000) != 0) {
+                        sendPropertyNotifyEvent(wid, prop, state = 1)
                     }
                 }
                 20 -> { // GetProperty
@@ -1071,6 +1084,19 @@ class EmbeddedX11Server(
                     }
                 }
             }
+        }
+
+        private fun sendPropertyNotifyEvent(wid: Int, atom: Int, state: Int) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(28) // PropertyNotify
+            ev.put(0)
+            ev.putShort(seq.toShort())
+            ev.putInt(wid)
+            ev.putInt(atom)
+            ev.putInt((System.currentTimeMillis() and 0x7FFFFFFFL).toInt())
+            ev.put(state.toByte()) // 0=NewValue, 1=Deleted
+            ev.put(ByteArray(15))
+            sendBytes(ev.array())
         }
 
         private fun sendMapNotifyEvent(wid: Int) {
