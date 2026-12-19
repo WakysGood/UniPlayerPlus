@@ -88,6 +88,7 @@ class EmbeddedX11Server(
         var width: Int,
         var height: Int,
         var mapped: Boolean = false,
+        var overrideRedirect: Boolean = false,
         var eventMask: Int = 0,
         val properties: ConcurrentHashMap<Int, XProperty> = ConcurrentHashMap()
     )
@@ -120,10 +121,10 @@ class EmbeddedX11Server(
     }
 
     fun getDiagStatus(): String {
-        val mapped = windows.values.filter { it.mapped && it.id != rootWindowId }
-            .joinToString(",") { "0x${it.id.toString(16)}(${it.width}x${it.height})" }
-        val ops = recentOpcodes.toList().takeLast(10).joinToString(",")
-        return "clients=${clients.size} reqs=${totalRequests.get()} putImg=${putImageCount.get()} mapped=[$mapped] lastOps=[$ops]"
+        val bigWins = windows.values.filter { it.id != rootWindowId && (it.width >= 64 || it.height >= 64) }
+            .joinToString(",") { "0x${it.id.toString(16)}(${it.width}x${it.height},m=${it.mapped},or=${it.overrideRedirect})" }
+        val ops = recentOpcodes.toList().takeLast(12).joinToString(",")
+        return "clients=${clients.size} reqs=${totalRequests.get()} putImg=${putImageCount.get()} wins=[$bigWins] lastOps=[$ops]"
     }
 
     fun attachSurfaceHolder(holder: SurfaceHolder?) {
@@ -423,14 +424,22 @@ class EmbeddedX11Server(
                     val w = bb.short.toInt() and 0xFFFF
                     val h = bb.short.toInt() and 0xFFFF
                     var eventMask = 0
+                    var overrideRedirect = false
                     if (bb.remaining() >= 12) {
                         bb.short // border-width
                         bb.short // class
                         bb.int   // visual
                         val valueMask = bb.int
-                        eventMask = extractEventMaskFromValueList(valueMask, bb)
+                        val parsed = parseWindowAttrValueList(valueMask, bb)
+                        eventMask = parsed.first
+                        overrideRedirect = parsed.second == true
                     }
-                    windows[wid] = XWindow(wid, parent, x, y, w.coerceAtLeast(1), h.coerceAtLeast(1), eventMask = eventMask)
+                    windows[wid] = XWindow(
+                        wid, parent, x, y,
+                        w.coerceAtLeast(1), h.coerceAtLeast(1),
+                        overrideRedirect = overrideRedirect,
+                        eventMask = eventMask
+                    )
                     if (w >= 64 && h >= 64) {
                         traceAfterCreate = true
                         onLog("X11 CreateWindow wid=0x${wid.toString(16)} ${w}x${h}")
@@ -439,9 +448,12 @@ class EmbeddedX11Server(
                 2 -> { // ChangeWindowAttributes
                     val wid = bb.int
                     val valueMask = bb.int
-                    val mask = extractEventMaskFromValueList(valueMask, bb)
+                    val parsed = parseWindowAttrValueList(valueMask, bb)
                     if ((valueMask and 0x0800) != 0) {
-                        windows[wid]?.eventMask = mask
+                        windows[wid]?.eventMask = parsed.first
+                    }
+                    if (parsed.second != null) {
+                        windows[wid]?.overrideRedirect = parsed.second == true
                     }
                 }
                 3 -> { // GetWindowAttributes
@@ -459,7 +471,7 @@ class EmbeddedX11Server(
                     reply.put(0) // 24 save-under
                     reply.put(1) // 25 map-is-installed
                     reply.put(if (win?.mapped == true) 2 else 0) // 26 map-state (0=Unmapped, 2=Viewable)
-                    reply.put(0) // 27 override-redirect
+                    reply.put(if (win?.overrideRedirect == true) 1 else 0) // 27 override-redirect
                     reply.putInt(defaultColormapId) // 28..31 colormap
                     reply.putInt(win?.eventMask ?: 0) // 32..35 all-event-masks
                     reply.putInt(win?.eventMask ?: 0) // 36..39 your-event-mask
@@ -498,6 +510,7 @@ class EmbeddedX11Server(
                 10 -> { // UnmapWindow
                     val wid = bb.int
                     windows[wid]?.mapped = false
+                    notifyWindowOwnerAndSelf(wid) { it.sendUnmapNotifyEvent(wid) }
                 }
                 12 -> { // ConfigureWindow
                     val wid = bb.int
@@ -727,7 +740,13 @@ class EmbeddedX11Server(
                     sendBytes(reply.array())
                 }
                 42 -> { // SetInputFocus
-                    inputFocusWindow = bb.int
+                    val wid = bb.int
+                    if (wid != 0 && wid != 1) {
+                        inputFocusWindow = wid
+                        if (wid != rootWindowId) {
+                            notifyWindowOwnerAndSelf(wid) { it.sendFocusEvent(opcode = 9, wid = wid) }
+                        }
+                    }
                 }
                 43 -> { // GetInputFocus
                     val reply = ByteBuffer.allocate(32).order(order)
@@ -1097,19 +1116,22 @@ class EmbeddedX11Server(
             }
         }
 
-        private fun extractEventMaskFromValueList(valueMask: Int, bb: ByteBuffer): Int {
+        private fun parseWindowAttrValueList(valueMask: Int, bb: ByteBuffer): Pair<Int, Boolean?> {
             var mask = 0
+            var overrideRedirect: Boolean? = null
             for (bit in 0 until 15) {
                 val flag = 1 shl bit
                 if ((valueMask and flag) != 0) {
                     if (bb.remaining() < 4) break
                     val value = bb.int
-                    if (flag == 0x0800) { // CWEventMask
+                    if (flag == 0x0200) { // CWOverrideRedirect
+                        overrideRedirect = (value != 0)
+                    } else if (flag == 0x0800) { // CWEventMask
                         mask = value
                     }
                 }
             }
-            return mask
+            return mask to overrideRedirect
         }
 
         private fun applyGcValueList(gc: XGc, valueMask: Int, bb: ByteBuffer) {
@@ -1160,6 +1182,29 @@ class EmbeddedX11Server(
             ev.putShort(y.toShort())
             ev.put(0) // override-redirect
             ev.put(ByteArray(11))
+            sendBytes(ev.array())
+        }
+
+        private fun sendUnmapNotifyEvent(wid: Int) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(18) // UnmapNotify
+            ev.put(0)
+            ev.putShort(seq.toShort())
+            ev.putInt(wid) // event
+            ev.putInt(wid) // window
+            ev.put(0) // from-configure
+            ev.put(ByteArray(19))
+            sendBytes(ev.array())
+        }
+
+        private fun sendFocusEvent(opcode: Int, wid: Int) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(opcode.toByte()) // 9=FocusIn, 10=FocusOut
+            ev.put(0) // detail = NotifyAncestor
+            ev.putShort(seq.toShort())
+            ev.putInt(wid)
+            ev.put(0) // mode = NotifyNormal
+            ev.put(ByteArray(23))
             sendBytes(ev.array())
         }
 

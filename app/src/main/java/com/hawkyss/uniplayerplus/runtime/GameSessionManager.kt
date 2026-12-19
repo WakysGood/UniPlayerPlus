@@ -248,7 +248,7 @@ class GameSessionManager(context: Context) {
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
                 environment()["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
                 environment()["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
-                environment()["PULSE_LATENCY_MSEC"] = "60"
+                environment()["PULSE_LATENCY_MSEC"] = "150"
                 environment()["XLIB_NO_SHM"] = "1"
                 environment()["WINE_D3D_CONFIG"] = "renderer=gl;csmt=0"
                 if (hasAdrenoGpu) {
@@ -291,30 +291,27 @@ class GameSessionManager(context: Context) {
             _state.value = SessionState.RUNNING
             appendLog("Proceso PRoot iniciado.")
 
-            val lastOutputAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
-            val sessionStartMs = System.currentTimeMillis()
+            val engineReadyAtMs = java.util.concurrent.atomic.AtomicLong(0L)
             Thread({
-                var reports = 0
-                while (activeProcess === proc && proc.isAlive && !_firstFrameReady.value && reports < 2) {
+                val checkpointsSec = listOf(15L, 35L)
+                var nextIdx = 0
+                while (activeProcess === proc && proc.isAlive && !_firstFrameReady.value && nextIdx < checkpointsSec.size) {
                     try {
-                        Thread.sleep(3000L)
+                        Thread.sleep(2000L)
                     } catch (_: InterruptedException) {
                         break
                     }
-                    val now = System.currentTimeMillis()
-                    val silentMs = now - lastOutputAtMs.get()
-                    val elapsedMs = now - sessionStartMs
-                    if (elapsedMs >= 25_000L && silentMs >= 12_000L) {
-                        reports++
-                        appendLog("DIAG STALL #$reports (silencio=${silentMs / 1000}s):")
+                    val readyAt = engineReadyAtMs.get()
+                    if (readyAt == 0L) continue
+                    val sinceReadySec = (System.currentTimeMillis() - readyAt) / 1000L
+                    if (sinceReadySec >= checkpointsSec[nextIdx]) {
+                        nextIdx++
+                        appendLog("DIAG POST-INIT #$nextIdx (+${sinceReadySec}s tras D3D/Input):")
                         appendLog("  X11: ${x11Server?.getDiagStatus() ?: "off"}")
                         appendLog("  VirGL: ${virglServer?.getDiagStatus() ?: "off"}")
                         appendLog("  PulseAudio: ${pulseAudioServer?.getDiagStatus() ?: "off"}")
                         val procSnap = collectChildProcSnapshot()
-                        if (procSnap.isNotEmpty()) {
-                            procSnap.forEach { appendLog("  PROC: $it") }
-                        }
-                        lastOutputAtMs.set(System.currentTimeMillis())
+                        procSnap.forEach { appendLog("  PROC: $it") }
                     }
                 }
             }, "UniPlayer-StallDiag").apply {
@@ -326,7 +323,9 @@ class GameSessionManager(context: Context) {
                 try {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
-                            lastOutputAtMs.set(System.currentTimeMillis())
+                            if (line.contains("Initialized touch support") || line.contains("Version:  Direct3D")) {
+                                engineReadyAtMs.set(System.currentTimeMillis())
+                            }
                             appendLog(line)
                             if (forceGlCore && line.contains("was not built from editor")) {
                                 // El juego no incluye shaders OpenGL: no volver a forzar GLCore.
@@ -456,9 +455,24 @@ class GameSessionManager(context: Context) {
             val stime = fields.getOrNull(12) ?: "0"
             val wchan = runCatching { File(dir, "wchan").readText().trim() }.getOrDefault("?")
             val taskDir = File(dir, "task")
-            val tidCount = taskDir.listFiles()?.size ?: 1
+            val taskEntries = taskDir.listFiles()
+            val tidCount = taskEntries?.size ?: 1
             results.add("pid=$pid comm=$comm state=$state cpu=${utime}+${stime} wchan=$wchan tids=$tidCount")
-            if (results.size >= 10) break
+            // Para el proceso del juego (no servicios de Wine), volcar los hilos principales
+            if (comm !in setOf("libpulseaudio.s", "libproot.so", "wineserver", "services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "explorer.exe", "rpcss.exe") &&
+                taskEntries != null
+            ) {
+                taskEntries.take(12).forEach { td ->
+                    val tComm = runCatching { File(td, "comm").readText().trim() }.getOrDefault("?")
+                    val tStat = runCatching { File(td, "stat").readText().trim() }.getOrDefault("")
+                    val tf = tStat.substringAfterLast(") ", "").split(' ')
+                    val tState = tf.getOrNull(0) ?: "?"
+                    val tCpu = "${tf.getOrNull(11) ?: "0"}+${tf.getOrNull(12) ?: "0"}"
+                    val tWchan = runCatching { File(td, "wchan").readText().trim() }.getOrDefault("?")
+                    results.add("  tid=${td.name} ($tComm) $tState cpu=$tCpu wchan=$tWchan")
+                }
+            }
+            if (results.size >= 24) break
         }
         results
     }.getOrDefault(emptyList())

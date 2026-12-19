@@ -55,7 +55,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "fixme-all,err+all,warn+pulse,warn+mmdevapi,fixme+winediag"
+        env["WINEDEBUG"] = "fixme-all,err+all,fixme+winediag"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
@@ -130,7 +130,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
         // Audio: el servidor PulseAudio embebido expone AAudio nativo en unix:/tmp/.pulse_socket
         env["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
         env["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
-        env["PULSE_LATENCY_MSEC"] = "60"
+        env["PULSE_LATENCY_MSEC"] = "150"
         when (settings.audioEngine) {
             "PulseAudio" -> {
                 env["WINEDRV_AUDIO"] = "pulse"
