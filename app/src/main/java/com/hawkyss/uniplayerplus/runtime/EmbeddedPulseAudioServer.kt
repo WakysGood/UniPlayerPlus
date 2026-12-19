@@ -87,7 +87,7 @@ class EmbeddedPulseAudioServer(
             "--use-pid-file=false",
             "--exit-idle-time=-1",
             "--log-target=stderr",
-            "--log-level=warn",
+            "--log-level=notice",
             "--dl-search-path=${modulesDir.absolutePath}"
         )
 
@@ -140,6 +140,11 @@ class EmbeddedPulseAudioServer(
             stop()
             false
         }
+    }
+
+    fun getDiagStatus(): String {
+        val alive = process?.isAlive == true
+        return "alive=$alive sock=${socketFile.exists()}"
     }
 
     fun stop() {

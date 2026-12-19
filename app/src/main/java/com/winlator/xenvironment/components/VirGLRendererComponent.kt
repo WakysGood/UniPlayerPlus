@@ -32,6 +32,10 @@ class VirGLRendererComponent(
 
     private val running = AtomicBoolean(false)
     private val firstFlushLogged = AtomicBoolean(false)
+    private val totalRequests = java.util.concurrent.atomic.AtomicLong(0)
+    private val inHandleRequest = AtomicBoolean(false)
+    private val handleRequestStartMs = java.util.concurrent.atomic.AtomicLong(0)
+    private val activeClientCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val pendingAccepts = ConcurrentLinkedQueue<ParcelFileDescriptor>()
     private val deadFds = ConcurrentHashMap.newKeySet<Int>()
 
@@ -45,6 +49,13 @@ class VirGLRendererComponent(
     private external fun destroyClient(clientPtr: Long)
     private external fun destroyRenderer(clientPtr: Long)
     private external fun getCurrentEGLContextPtr(): Long
+
+    fun getDiagStatus(): String {
+        val stuckMs = if (inHandleRequest.get()) {
+            (System.currentTimeMillis() - handleRequestStartMs.get()).coerceAtLeast(0L)
+        } else 0L
+        return "clients=${activeClientCount.get()} reqs=${totalRequests.get()} inCall=${inHandleRequest.get()}(${stuckMs}ms)"
+    }
 
     @Keep
     fun killConnection(fd: Int) {
@@ -148,6 +159,7 @@ class VirGLRendererComponent(
                     }
                     if (ptr != 0L) {
                         activeClients[fd] = ActiveClient(fd, pfd, ptr)
+                        activeClientCount.set(activeClients.size)
                     } else {
                         runCatching { pfd.close() }
                     }
@@ -183,10 +195,15 @@ class VirGLRendererComponent(
                         val client = snapshot[i]
                         if ((revents and OsConstants.POLLIN) != 0) {
                             try {
+                                handleRequestStartMs.set(System.currentTimeMillis())
+                                inHandleRequest.set(true)
                                 handleRequest(client.clientPtr)
+                                totalRequests.incrementAndGet()
                             } catch (e: Throwable) {
                                 onLog("ERROR VirGL handleRequest(fd=${client.fd}): ${e.message}")
                                 deadFds.add(client.fd)
+                            } finally {
+                                inHandleRequest.set(false)
                             }
                         } else if ((revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
                             deadFds.add(client.fd)
@@ -199,6 +216,7 @@ class VirGLRendererComponent(
                     deadFds.clear()
                     for (fd in toRemove) {
                         val removed = activeClients.remove(fd) ?: continue
+                        activeClientCount.set(activeClients.size)
                         onLog("Cliente VirGL GPU desconectado (fd=$fd).")
                         runCatching { destroyClient(removed.clientPtr) }
                         runCatching { removed.pfd.close() }

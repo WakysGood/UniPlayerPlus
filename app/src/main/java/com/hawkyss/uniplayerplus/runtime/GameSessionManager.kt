@@ -291,10 +291,42 @@ class GameSessionManager(context: Context) {
             _state.value = SessionState.RUNNING
             appendLog("Proceso PRoot iniciado.")
 
+            val lastOutputAtMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+            val sessionStartMs = System.currentTimeMillis()
+            Thread({
+                var reports = 0
+                while (activeProcess === proc && proc.isAlive && !_firstFrameReady.value && reports < 2) {
+                    try {
+                        Thread.sleep(3000L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    val now = System.currentTimeMillis()
+                    val silentMs = now - lastOutputAtMs.get()
+                    val elapsedMs = now - sessionStartMs
+                    if (elapsedMs >= 25_000L && silentMs >= 12_000L) {
+                        reports++
+                        appendLog("DIAG STALL #$reports (silencio=${silentMs / 1000}s):")
+                        appendLog("  X11: ${x11Server?.getDiagStatus() ?: "off"}")
+                        appendLog("  VirGL: ${virglServer?.getDiagStatus() ?: "off"}")
+                        appendLog("  PulseAudio: ${pulseAudioServer?.getDiagStatus() ?: "off"}")
+                        val procSnap = collectChildProcSnapshot()
+                        if (procSnap.isNotEmpty()) {
+                            procSnap.forEach { appendLog("  PROC: $it") }
+                        }
+                        lastOutputAtMs.set(System.currentTimeMillis())
+                    }
+                }
+            }, "UniPlayer-StallDiag").apply {
+                isDaemon = true
+                start()
+            }
+
             Thread {
                 try {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
+                            lastOutputAtMs.set(System.currentTimeMillis())
                             appendLog(line)
                             if (forceGlCore && line.contains("was not built from editor")) {
                                 // El juego no incluye shaders OpenGL: no volver a forzar GLCore.
@@ -405,6 +437,31 @@ class GameSessionManager(context: Context) {
             appendLog("Sesión detenida.")
         }
     }
+
+    private fun collectChildProcSnapshot(): List<String> = runCatching {
+        val myPid = android.os.Process.myPid()
+        val procRoot = File("/proc")
+        val entries = procRoot.listFiles { f -> f.isDirectory && f.name.all { it.isDigit() } }
+            ?: return emptyList()
+        val results = mutableListOf<String>()
+        for (dir in entries) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (pid == myPid) continue
+            val comm = runCatching { File(dir, "comm").readText().trim() }.getOrNull() ?: continue
+            val statText = runCatching { File(dir, "stat").readText().trim() }.getOrNull() ?: continue
+            val afterComm = statText.substringAfterLast(") ", "")
+            val fields = afterComm.split(' ')
+            val state = fields.getOrNull(0) ?: "?"
+            val utime = fields.getOrNull(11) ?: "0"
+            val stime = fields.getOrNull(12) ?: "0"
+            val wchan = runCatching { File(dir, "wchan").readText().trim() }.getOrDefault("?")
+            val taskDir = File(dir, "task")
+            val tidCount = taskDir.listFiles()?.size ?: 1
+            results.add("pid=$pid comm=$comm state=$state cpu=${utime}+${stime} wchan=$wchan tids=$tidCount")
+            if (results.size >= 10) break
+        }
+        results
+    }.getOrDefault(emptyList())
 
     private fun appendLog(line: String) {
         val timestamp = timeFormat.format(Date())

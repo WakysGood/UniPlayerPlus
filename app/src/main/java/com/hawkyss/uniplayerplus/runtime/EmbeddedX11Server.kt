@@ -38,6 +38,9 @@ class EmbeddedX11Server(
     private val firstFrameFired = AtomicBoolean(false)
     private val frameDirty = AtomicBoolean(false)
     private val firstPutImageLogged = AtomicBoolean(false)
+    private val totalRequests = java.util.concurrent.atomic.AtomicLong(0)
+    private val putImageCount = java.util.concurrent.atomic.AtomicLong(0)
+    private val recentOpcodes = java.util.concurrent.ConcurrentLinkedDeque<String>()
     private var serverSocket: ServerSocket? = null
     private val acceptExecutor = Executors.newSingleThreadExecutor()
     private val clientExecutor = Executors.newCachedThreadPool()
@@ -114,6 +117,13 @@ class EmbeddedX11Server(
         synchronized(fbLock) {
             fbCanvas.drawColor(Color.BLACK)
         }
+    }
+
+    fun getDiagStatus(): String {
+        val mapped = windows.values.filter { it.mapped && it.id != rootWindowId }
+            .joinToString(",") { "0x${it.id.toString(16)}(${it.width}x${it.height})" }
+        val ops = recentOpcodes.toList().takeLast(10).joinToString(",")
+        return "clients=${clients.size} reqs=${totalRequests.get()} putImg=${putImageCount.get()} mapped=[$mapped] lastOps=[$ops]"
     }
 
     fun attachSurfaceHolder(holder: SurfaceHolder?) {
@@ -312,6 +322,9 @@ class EmbeddedX11Server(
                     val body = ByteArray(bodyLen)
                     if (bodyLen > 0) input.readFully(body)
                     seq++
+                    totalRequests.incrementAndGet()
+                    recentOpcodes.addLast("$opcode")
+                    while (recentOpcodes.size > 16) recentOpcodes.pollFirst()
                     handleRequest(opcode, dataByte, body, order)
                 }
             } catch (e: Exception) {
@@ -823,6 +836,7 @@ class EmbeddedX11Server(
                     notifyFrameRendered()
                 }
                 72 -> { // PutImage
+                    putImageCount.incrementAndGet()
                     val drawable = bb.int
                     bb.int // gc
                     val w = bb.short.toInt() and 0xFFFF
