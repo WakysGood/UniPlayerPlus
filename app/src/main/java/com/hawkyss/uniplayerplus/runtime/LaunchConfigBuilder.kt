@@ -55,7 +55,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "-all"
+        env["WINEDEBUG"] = "err+d3d,err+x11drv,err+vulkan"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
@@ -114,8 +114,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
             "60 FPS" -> "60"
             else -> "0"
         }
-        // Deshabilitar winegstreamer, winemenubuilder, Mono y Gecko para evitar pausas de minutos al iniciar
-        env["WINEDLLOVERRIDES"] = "d3d11=n,b;d3d10core=n,b;dxgi=n,b;d3d9=n,b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
+        // Usar WineD3D integrado (builtin) para compatibilidad directa con X11 PutImage sin requerir DRI3
+        env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+        env["WINEDLLOVERRIDES"] = "d3d11=b;d3d10core=b;dxgi=b;d3d9=b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
 
         // Audio
         when (settings.audioEngine) {

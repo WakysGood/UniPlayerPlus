@@ -361,6 +361,9 @@ class EmbeddedX11Server(
                     val w = bb.short.toInt() and 0xFFFF
                     val h = bb.short.toInt() and 0xFFFF
                     windows[wid] = XWindow(wid, parent, x, y, w.coerceAtLeast(1), h.coerceAtLeast(1))
+                    if (w >= 64 && h >= 64) {
+                        onLog("X11 CreateWindow wid=0x${wid.toString(16)} ${w}x${h}")
+                    }
                 }
                 3 -> { // GetWindowAttributes
                     val wid = bb.int
@@ -383,8 +386,10 @@ class EmbeddedX11Server(
                 }
                 8 -> { // MapWindow
                     val wid = bb.int
-                    windows[wid]?.mapped = true
-                    sendExposeEvent(wid, windows[wid]?.width ?: screenWidth, windows[wid]?.height ?: screenHeight)
+                    val win = windows[wid]
+                    win?.mapped = true
+                    onLog("X11 MapWindow wid=0x${wid.toString(16)} (${win?.width ?: 0}x${win?.height ?: 0})")
+                    sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
                     notifyFrameRendered()
                 }
                 10 -> { // UnmapWindow
