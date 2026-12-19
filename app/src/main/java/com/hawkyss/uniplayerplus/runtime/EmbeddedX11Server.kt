@@ -50,6 +50,7 @@ class EmbeddedX11Server(
     private val defaultVisualId = 0x00000021
     private val defaultColormapId = 0x00000022
     private val nextAtomId = AtomicInteger(100)
+    private val nextClientSlot = AtomicInteger(1)
     private val atoms = ConcurrentHashMap<String, Int>()
     private val atomNames = ConcurrentHashMap<Int, String>()
     private val windows = ConcurrentHashMap<Int, XWindow>()
@@ -224,7 +225,9 @@ class EmbeddedX11Server(
         private val input = DataInputStream(BufferedInputStream(socket.getInputStream()))
         private val output: OutputStream = socket.getOutputStream()
         private val writeLock = Any()
+        private val resourceIdBase = (nextClientSlot.getAndIncrement() and 0x1F) shl 21
         private var seq = 0
+        private var traceAfterCreate = false
 
         fun close() {
             runCatching { socket.close() }
@@ -266,6 +269,9 @@ class EmbeddedX11Server(
                     val body = ByteArray(bodyLen)
                     if (bodyLen > 0) input.readFully(body)
                     seq++
+                    if (traceAfterCreate && opcode != 16) {
+                        onLog("X11 post-create op=$opcode len=$lengthWords")
+                    }
                     handleRequest(opcode, dataByte, body, order)
                 }
             } catch (_: Exception) {
@@ -289,8 +295,8 @@ class EmbeddedX11Server(
 
             // Additional data (32 bytes)
             buf.putInt(1) // release
-            buf.putInt(0x00400000) // resource-id-base
-            buf.putInt(0x003FFFFF) // resource-id-mask
+            buf.putInt(resourceIdBase) // resource-id-base único por cliente
+            buf.putInt(0x001FFFFF) // resource-id-mask
             buf.putInt(256) // motion buffer size
             buf.putShort(vendor.size.toShort())
             buf.putShort(65535.toShort()) // max request len
@@ -362,6 +368,7 @@ class EmbeddedX11Server(
                     val h = bb.short.toInt() and 0xFFFF
                     windows[wid] = XWindow(wid, parent, x, y, w.coerceAtLeast(1), h.coerceAtLeast(1))
                     if (w >= 64 && h >= 64) {
+                        traceAfterCreate = true
                         onLog("X11 CreateWindow wid=0x${wid.toString(16)} ${w}x${h}")
                     }
                 }

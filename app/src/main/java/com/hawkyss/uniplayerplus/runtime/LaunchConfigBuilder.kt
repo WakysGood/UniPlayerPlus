@@ -55,7 +55,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "err+d3d,err+x11drv,err+vulkan"
+        env["WINEDEBUG"] = "err+all,fixme-all"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
