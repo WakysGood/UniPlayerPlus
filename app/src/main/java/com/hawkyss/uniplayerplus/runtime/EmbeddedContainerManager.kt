@@ -204,7 +204,13 @@ class EmbeddedContainerManager(private val context: Context) {
         val rawWineDir = (spec.selectedRuntimes[RuntimeType.WINE]
             ?: runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() })
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
-        val wineDir = resolveNestedWineDir(rawWineDir)
+        val hasBuiltinWine = File(effectiveRootfs, "opt/wine/bin/wine").exists() ||
+            File(effectiveRootfs, "opt/wine/bin/wine64").exists()
+        val preferBuiltinWine = hasBuiltinWine && (
+            spec.environmentVariables["UNI_WINE_PREFER_BUILTIN"] == "1" ||
+                rawWineDir == null
+            )
+        val wineDir = if (preferBuiltinWine) null else resolveNestedWineDir(rawWineDir)
         val box64Dir = (spec.selectedRuntimes[RuntimeType.BOX64]
             ?: runtimes.firstOrNull { it.type == RuntimeType.BOX64 && it.installed && !it.extractedPath.isNullOrBlank() })
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
@@ -216,6 +222,13 @@ class EmbeddedContainerManager(private val context: Context) {
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
 
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
+        val ldLinuxHost = File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1").takeIf { it.exists() }
+            ?: File(effectiveRootfs, "lib/ld-linux-aarch64.so.1").takeIf { it.exists() }
+        if (ldLinuxHost != null) {
+            // Bind puntual (no circular) del loader glibc para que box64 pueda re-ejecutarse en hijos (wine/wineserver)
+            args.add("-b")
+            args.add("${ldLinuxHost.absolutePath}:/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1")
+        }
         // Solo montar wineDir sobre /opt/wine si realmente contiene bin/wine (evita ocultar el Wine integrado del rootfs)
         if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
             args.add("-b")
