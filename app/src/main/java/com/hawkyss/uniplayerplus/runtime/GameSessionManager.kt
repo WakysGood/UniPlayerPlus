@@ -46,6 +46,7 @@ class GameSessionManager(context: Context) {
     private var activeProcess: Process? = null
     private var x11Server: EmbeddedX11Server? = null
     private var virglServer: VirGLRendererComponent? = null
+    private var pulseAudioServer: EmbeddedPulseAudioServer? = null
     private var attachedSurfaceHolder: SurfaceHolder? = null
     // Juegos cuyo arranque D3D11 (WineD3D) falló: se relanzan con -force-glcore
     private val glCoreFallbackGames: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -214,6 +215,19 @@ class GameSessionManager(context: Context) {
                 virglServer = virgl
             }
 
+            // Iniciar servidor PulseAudio embebido (AAudio nativo via /tmp/.pulse_socket)
+            val pulseDir = runtimeManager.ensurePulseAudioModulesInstalled { appendLog(it) }
+            if (pulseDir != null) {
+                val pulse = EmbeddedPulseAudioServer(
+                    nativeLibDir = containerManager.nativeLibDir,
+                    pulseDir = pulseDir,
+                    tmpDir = containerManager.tmpDir,
+                    onLog = { line -> appendLog(line) }
+                )
+                pulseAudioServer = pulse
+                pulse.start()
+            }
+
             val glBackendLabel = if (hasAdrenoGpu) {
                 "zink + Turnip (Adreno /dev/kgsl-3d0)"
             } else {
@@ -232,6 +246,9 @@ class GameSessionManager(context: Context) {
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
                 environment()["DISPLAY"] = server.displayString
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
+                environment()["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
+                environment()["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
+                environment()["PULSE_LATENCY_MSEC"] = "60"
                 environment()["XLIB_NO_SHM"] = "1"
                 environment()["WINE_D3D_CONFIG"] = "renderer=gl;csmt=0"
                 if (hasAdrenoGpu) {
@@ -365,6 +382,8 @@ class GameSessionManager(context: Context) {
     }
 
     fun stopSession() {
+        pulseAudioServer?.stop()
+        pulseAudioServer = null
         virglServer?.stop()
         virglServer = null
         x11Server?.stop()

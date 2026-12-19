@@ -55,7 +55,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "err+all,warn+d3d,warn+d3d11,fixme-all,fixme+winediag"
+        env["WINEDEBUG"] = "fixme-all,err+all,fixme+winediag"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
@@ -119,17 +119,19 @@ class LaunchConfigBuilder(private val filesDir: File) {
         env["XLIB_NO_SHM"] = "1"
         env["WINEDLLOVERRIDES"] = "d3d11=b;d3d10core=b;dxgi=b;d3d9=b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
 
-        // Audio
+        // Audio: el servidor PulseAudio embebido expone AAudio nativo en unix:/tmp/.pulse_socket
+        env["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
+        env["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
+        env["PULSE_LATENCY_MSEC"] = "60"
         when (settings.audioEngine) {
             "PulseAudio" -> {
-                env["PULSE_SERVER"] = "127.0.0.1"
                 env["WINEDRV_AUDIO"] = "pulse"
             }
             "ALSA" -> {
-                env["WINEDRV_AUDIO"] = "alsa"
+                env["WINEDRV_AUDIO"] = "pulse"
             }
             "AAudio" -> {
-                env["WINEDRV_AUDIO"] = "aaudio"
+                env["WINEDRV_AUDIO"] = "pulse"
             }
         }
 

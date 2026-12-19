@@ -375,13 +375,13 @@ class EmbeddedContainerManager(private val context: Context) {
                     hasGlibcLoader && box64Bin != null && wineBin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
-                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
+                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/data/data/com.winlator/files/rootfs/lib/pulseaudio:/usr/lib:/usr/lib/pulseaudio:/lib",
                         box64Bin, wineBin, gameExe
                     ) + unityExtraArgs
                     hasGlibcLoader && box64Bin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
-                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
+                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/data/data/com.winlator/files/rootfs/lib/pulseaudio:/usr/lib:/usr/lib/pulseaudio:/lib",
                         box64Bin, gameExe
                     ) + unityExtraArgs
                     box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe) + unityExtraArgs

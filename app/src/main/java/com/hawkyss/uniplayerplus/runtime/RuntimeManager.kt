@@ -205,20 +205,51 @@ class RuntimeManager(private val context: Context) {
         }
         onLog("Unidades Wine listas: C:=../drive_c, D:=/mnt/game, Z:=/")
 
-        // Asegurar Managed=N y Decorated=N en user.reg para mapeo directo en EmbeddedX11Server
+        // Asegurar Managed=N y Decorated=N en user.reg para mapeo directo en EmbeddedX11Server,
+        // y fijar Audio=pulse en [Software\\Wine\\Drivers] para usar el servidor PulseAudio (AAudio)
+        // y evitar que Wine haga fallback a winealsa.drv (que crashea mmdevapi sin android_aserver).
         val userReg = File(prefixDir, "user.reg")
         if (userReg.isFile) {
             runCatching {
-                val content = userReg.readText()
+                var content = userReg.readText()
+                var changed = false
                 if (!content.contains("[Software\\\\Wine\\\\X11 Driver]", ignoreCase = true)) {
-                    userReg.appendText(
-                        "\n[Software\\\\Wine\\\\X11 Driver]\n" +
-                            "\"Managed\"=\"N\"\n" +
-                            "\"Decorated\"=\"N\"\n" +
-                            "\"GrabFullscreen\"=\"N\"\n" +
-                            "\"UseTakeFocus\"=\"N\"\n"
-                    )
+                    content += "\n[Software\\\\Wine\\\\X11 Driver]\n" +
+                        "\"Managed\"=\"N\"\n" +
+                        "\"Decorated\"=\"N\"\n" +
+                        "\"GrabFullscreen\"=\"N\"\n" +
+                        "\"UseTakeFocus\"=\"N\"\n"
+                    changed = true
                     onLog("Registro Wine actualizado: X11 Driver Managed=N, Decorated=N")
+                }
+                val driversHeader = "[Software\\\\Wine\\\\Drivers]"
+                val driversRegex = Regex(
+                    """(?i)(\[Software\\\\Wine\\\\Drivers\][^\n]*\n)([^\[]*)"""
+                )
+                val match = driversRegex.find(content)
+                if (match == null) {
+                    content += "\n$driversHeader\n\"Audio\"=\"pulse\"\n"
+                    changed = true
+                    onLog("Registro Wine actualizado: Drivers Audio=pulse")
+                } else {
+                    val sectionBody = match.groupValues[2]
+                    val audioLineRegex = Regex("""(?im)^"Audio"="[^"]*"\r?$""")
+                    val newBody = if (audioLineRegex.containsMatchIn(sectionBody)) {
+                        audioLineRegex.replace(sectionBody, "\"Audio\"=\"pulse\"")
+                    } else {
+                        "\"Audio\"=\"pulse\"\n$sectionBody"
+                    }
+                    if (newBody != sectionBody) {
+                        content = content.replaceRange(
+                            match.range,
+                            match.groupValues[1] + newBody
+                        )
+                        changed = true
+                        onLog("Registro Wine actualizado: Drivers Audio=pulse")
+                    }
+                }
+                if (changed) {
+                    userReg.writeText(content)
                 }
             }
         }
@@ -359,6 +390,46 @@ class RuntimeManager(private val context: Context) {
         rootfsDir: File,
         onLog: (String) -> Unit = {}
     ): Boolean = ensureBundledGlDriverInstalled(rootfsDir, useVirgl = false, onLog = onLog)
+
+    /**
+     * Garantiza que los módulos de PulseAudio (module-native-protocol-unix.so, module-aaudio-sink.so,
+     * libprotocol-native.so) estén extraídos en filesDir/container/pulseaudio/modules.
+     */
+    fun ensurePulseAudioModulesInstalled(
+        onLog: (String) -> Unit = {}
+    ): File? {
+        val pulseDir = File(context.filesDir, "container/pulseaudio")
+        val modulesDir = File(pulseDir, "modules")
+        val unixMod = File(modulesDir, "module-native-protocol-unix.so")
+        val aaudioMod = File(modulesDir, "module-aaudio-sink.so")
+        if (unixMod.isFile && aaudioMod.isFile) {
+            return pulseDir
+        }
+        val assetPath = "$BUNDLED_WINLATOR_DIR/pulseaudio.tzst"
+        if (!assetExists(assetPath)) {
+            onLog("WARN: Asset $assetPath no encontrado; PulseAudio embebido no disponible.")
+            return null
+        }
+        val tempPulse = File(context.cacheDir, "bundled_pulseaudio_ondemand.tzst")
+        return try {
+            onLog("Extrayendo módulos PulseAudio (AAudio)...")
+            pulseDir.mkdirs()
+            copyAssetToFile(assetPath, tempPulse)
+            val (_, stats) = extractArchiveInto(tempPulse, pulseDir, pulseDir.canonicalPath)
+            if (unixMod.isFile && aaudioMod.isFile) {
+                onLog("Módulos PulseAudio listos (${stats.files} archivo(s)).")
+                pulseDir
+            } else {
+                onLog("WARN: No se encontraron módulos PulseAudio tras extraer pulseaudio.tzst.")
+                null
+            }
+        } catch (e: Exception) {
+            onLog("WARN: Error extrayendo pulseaudio.tzst: ${e.message}")
+            null
+        } finally {
+            tempPulse.takeIf { it.exists() }?.delete()
+        }
+    }
 
     /**
      * Re-extrae un runtime ya instalado sin borrar su comprimido descargado ni los assets incluidos.
