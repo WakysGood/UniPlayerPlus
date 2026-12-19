@@ -218,13 +218,13 @@ class GameSessionManager(context: Context) {
                     environment()["GALLIUM_DRIVER"] = "zink"
                     environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
                     environment()["TU_DEBUG"] = "noconform"
-                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5COMPAT"
+                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
                     environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
                 } else {
                     environment()["GALLIUM_DRIVER"] = "virpipe"
                     environment()["VIRGL_SERVER_PATH"] = "/tmp/.virgl_server"
-                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.3COMPAT"
-                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "430"
+                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
+                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
                 }
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
