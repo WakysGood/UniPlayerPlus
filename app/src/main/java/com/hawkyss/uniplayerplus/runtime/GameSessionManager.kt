@@ -47,7 +47,12 @@ class GameSessionManager(context: Context) {
     private var x11Server: EmbeddedX11Server? = null
     private var virglServer: VirGLRendererComponent? = null
     private var pulseAudioServer: EmbeddedPulseAudioServer? = null
+    private val debugBridge = LocalDebugBridge(sessionManager = this)
     private var attachedSurfaceHolder: SurfaceHolder? = null
+
+    init {
+        debugBridge.start()
+    }
     // Juegos cuyo arranque D3D11 (WineD3D) falló: se relanzan con -force-glcore
     private val glCoreFallbackGames: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     @Volatile private var glCoreRetryScheduled = false
@@ -251,6 +256,8 @@ class GameSessionManager(context: Context) {
                 environment()["PULSE_LATENCY_MSEC"] = "150"
                 environment()["XLIB_NO_SHM"] = "1"
                 environment()["WINE_D3D_CONFIG"] = "renderer=gl;csmt=0"
+                environment()["WINEESYNC"] = "0"
+                environment()["WINEFSYNC"] = "0"
                 if (hasAdrenoGpu) {
                     environment()["GALLIUM_DRIVER"] = "zink"
                     environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
@@ -437,6 +444,20 @@ class GameSessionManager(context: Context) {
         }
     }
 
+    fun buildDebugStatusJson(): org.json.JSONObject {
+        val json = org.json.JSONObject()
+        json.put("state", _state.value.name)
+        json.put("firstFrameReady", _firstFrameReady.value)
+        json.put("gameTitle", _launchSpec.value?.detection?.executableName ?: "")
+        json.put("x11", x11Server?.getDiagStatus() ?: "off")
+        json.put("virgl", virglServer?.getDiagStatus() ?: "off")
+        json.put("pulseAudio", pulseAudioServer?.getDiagStatus() ?: "off")
+        val procArr = org.json.JSONArray()
+        collectChildProcSnapshot().forEach { procArr.put(it) }
+        json.put("procs", procArr)
+        return json
+    }
+
     private fun collectChildProcSnapshot(): List<String> = runCatching {
         val myPid = android.os.Process.myPid()
         val procRoot = File("/proc")
@@ -458,21 +479,28 @@ class GameSessionManager(context: Context) {
             val taskEntries = taskDir.listFiles()
             val tidCount = taskEntries?.size ?: 1
             results.add("pid=$pid comm=$comm state=$state cpu=${utime}+${stime} wchan=$wchan tids=$tidCount")
-            // Para el proceso del juego (no servicios de Wine), volcar los hilos principales
+            // Para el proceso del juego (no servicios de Wine), volcar los hilos no ociosos
             if (comm !in setOf("libpulseaudio.s", "libproot.so", "wineserver", "services.exe", "winedevice.exe", "plugplay.exe", "svchost.exe", "explorer.exe", "rpcss.exe") &&
                 taskEntries != null
             ) {
-                taskEntries.take(12).forEach { td ->
+                var shown = 0
+                for (td in taskEntries) {
                     val tComm = runCatching { File(td, "comm").readText().trim() }.getOrDefault("?")
                     val tStat = runCatching { File(td, "stat").readText().trim() }.getOrDefault("")
                     val tf = tStat.substringAfterLast(") ", "").split(' ')
                     val tState = tf.getOrNull(0) ?: "?"
-                    val tCpu = "${tf.getOrNull(11) ?: "0"}+${tf.getOrNull(12) ?: "0"}"
+                    val tU = tf.getOrNull(11)?.toLongOrNull() ?: 0L
+                    val tS = tf.getOrNull(12)?.toLongOrNull() ?: 0L
+                    val tCpu = "${tU}+${tS}"
                     val tWchan = runCatching { File(td, "wchan").readText().trim() }.getOrDefault("?")
-                    results.add("  tid=${td.name} ($tComm) $tState cpu=$tCpu wchan=$tWchan")
+                    val isInteresting = td.name.toIntOrNull() == pid || tState == "R" || tWchan != "pipe_read" || (tU + tS) > 5L
+                    if (isInteresting && shown < 16) {
+                        shown++
+                        results.add("  tid=${td.name} ($tComm) $tState cpu=$tCpu wchan=$tWchan")
+                    }
                 }
             }
-            if (results.size >= 24) break
+            if (results.size >= 30) break
         }
         results
     }.getOrDefault(emptyList())

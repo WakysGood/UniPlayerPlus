@@ -56,6 +56,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
         env["WINEDEBUG"] = "fixme-all,err+all,fixme+winediag"
+        // Evitar deadlocks de futex/eventfd bajo PRoot en Android
+        env["WINEESYNC"] = "0"
+        env["WINEFSYNC"] = "0"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
@@ -72,7 +75,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
                     env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
                     env["BOX64_DYNAREC_FASTNAN"] = "0"
                     env["BOX64_DYNAREC_FASTROUND"] = "0"
-                    env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                    env["BOX64_DYNAREC_STRONGMEM"] = "2"
                     env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
                     env["BOX64_DYNAREC_BIGBLOCK"] = "0"
                 }
@@ -86,12 +89,21 @@ class LaunchConfigBuilder(private val filesDir: File) {
                         env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
                     }
                 }
-                else -> { // Equilibrado (STRONGMEM=1 + WEAKBARRIER=1 evita deadlocks de IL2CPP/Mono en ARM64)
-                    env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
-                    env["BOX64_DYNAREC_FASTNAN"] = "1"
-                    env["BOX64_DYNAREC_FASTROUND"] = "1"
-                    env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                    env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                else -> { // Equilibrado: Unity IL2CPP/Mono requiere STRONGMEM=2 + SAFEFLAGS=2 + BIGBLOCK=0 en ARM64
+                    if (detection.isUnityProject) {
+                        env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
+                        env["BOX64_DYNAREC_FASTNAN"] = "1"
+                        env["BOX64_DYNAREC_FASTROUND"] = "1"
+                        env["BOX64_DYNAREC_STRONGMEM"] = "2"
+                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                        env["BOX64_DYNAREC_BIGBLOCK"] = "0"
+                    } else {
+                        env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
+                        env["BOX64_DYNAREC_FASTNAN"] = "1"
+                        env["BOX64_DYNAREC_FASTROUND"] = "1"
+                        env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                    }
                 }
             }
         } else {
