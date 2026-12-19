@@ -55,7 +55,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "err+all,fixme-all"
+        env["WINEDEBUG"] = "err+all,warn+d3d,warn+d3d11,warn+wgl,fixme-all"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
@@ -114,8 +114,8 @@ class LaunchConfigBuilder(private val filesDir: File) {
             "60 FPS" -> "60"
             else -> "0"
         }
-        // Usar WineD3D sobre OpenGL (Mesa Xlib-GLX: zink o softpipe) con salida directa X11 PutImage sin DRI3/SHM
-        env["WINE_D3D_CONFIG"] = "renderer=gl"
+        // Usar WineD3D sobre OpenGL (Mesa Xlib-GLX: VirGL o Zink) con csmt=0 y XPutImage sin DRI3/SHM
+        env["WINE_D3D_CONFIG"] = "renderer=gl;csmt=0"
         env["XLIB_NO_SHM"] = "1"
         env["WINEDLLOVERRIDES"] = "d3d11=b;d3d10core=b;dxgi=b;d3d9=b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
 

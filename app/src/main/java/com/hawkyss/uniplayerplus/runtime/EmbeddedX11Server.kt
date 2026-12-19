@@ -453,6 +453,19 @@ class EmbeddedX11Server(
                     reply.putShort(0).putShort(0) // 40..43 do-not-propagate-mask + pad
                     sendBytes(reply.array())
                 }
+                7 -> { // ReparentWindow
+                    val wid = bb.int
+                    val parent = bb.int
+                    val x = bb.short.toInt()
+                    val y = bb.short.toInt()
+                    val win = windows[wid]
+                    if (win != null) {
+                        win.parentId = parent
+                        win.x = x
+                        win.y = y
+                        sendReparentNotifyEvent(wid, parent, x, y)
+                    }
+                }
                 8 -> { // MapWindow
                     val wid = bb.int
                     val win = windows[wid]
@@ -466,7 +479,6 @@ class EmbeddedX11Server(
                         sendConfigureNotifyEvent(win)
                     }
                     sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
-                    notifyFrameRendered(immediate = true)
                 }
                 10 -> { // UnmapWindow
                     val wid = bb.int
@@ -838,7 +850,11 @@ class EmbeddedX11Server(
                             if (firstPutImageLogged.compareAndSet(false, true)) {
                                 onLog("X11 primer PutImage recibido (${w}x${h} en $ox,$oy) -> mostrando video.")
                             }
-                            notifyFrameRendered()
+                            if (w >= 64 && h >= 64) {
+                                notifyFrameRendered()
+                            } else {
+                                frameDirty.set(true)
+                            }
                         }
                     }
                 }
@@ -1096,6 +1112,21 @@ class EmbeddedX11Server(
             ev.putInt((System.currentTimeMillis() and 0x7FFFFFFFL).toInt())
             ev.put(state.toByte()) // 0=NewValue, 1=Deleted
             ev.put(ByteArray(15))
+            sendBytes(ev.array())
+        }
+
+        private fun sendReparentNotifyEvent(wid: Int, parent: Int, x: Int, y: Int) {
+            val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+            ev.put(21) // ReparentNotify
+            ev.put(0)
+            ev.putShort(seq.toShort())
+            ev.putInt(wid) // event
+            ev.putInt(wid) // window
+            ev.putInt(parent) // parent
+            ev.putShort(x.toShort())
+            ev.putShort(y.toShort())
+            ev.put(0) // override-redirect
+            ev.put(ByteArray(11))
             sendBytes(ev.array())
         }
 
