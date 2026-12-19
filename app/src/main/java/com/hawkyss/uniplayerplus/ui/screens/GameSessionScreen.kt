@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.os.Build
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
@@ -200,8 +201,8 @@ fun GameSessionScreen(
     var cursorNormY by remember { mutableFloatStateOf(0.5f) }
     var clickPulseColor by remember { mutableStateOf<Color?>(null) }
 
-    // Primer frame gráfico aún no confirmado por X11/Vulkan
-    val firstFrameConfirmed by remember { mutableStateOf(false) }
+    // Primer frame gráfico confirmado por el servidor X11 embebido
+    val firstFrameConfirmed by sessionManager.firstFrameReady.collectAsState()
 
     // Detector de tiempo sin salida nueva (>15 s)
     var stalledTimeoutReached by remember { mutableStateOf(false) }
@@ -328,11 +329,24 @@ fun GameSessionScreen(
         val surfaceWidthPx = remember(maxWidth, density) { with(density) { maxWidth.toPx().coerceAtLeast(1f) } }
         val surfaceHeightPx = remember(maxHeight, density) { with(density) { maxHeight.toPx().coerceAtLeast(1f) } }
 
-        // Superficie central lista para salida X11 / Vulkan
+        // Superficie central conectada al servidor X11 embebido
         AndroidView(
             factory = { ctx ->
                 SurfaceView(ctx).apply {
                     setBackgroundColor(android.graphics.Color.BLACK)
+                    holder.addCallback(object : SurfaceHolder.Callback {
+                        override fun surfaceCreated(holder: SurfaceHolder) {
+                            sessionManager.attachSurfaceHolder(holder)
+                        }
+
+                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                            sessionManager.attachSurfaceHolder(holder)
+                        }
+
+                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                            sessionManager.attachSurfaceHolder(null)
+                        }
+                    })
                 }
             },
             modifier = Modifier.fillMaxSize()

@@ -407,8 +407,11 @@ class EmbeddedContainerManager(private val context: Context) {
             if (srcDir.isDirectory && dstDir.isDirectory) {
                 srcDir.listFiles()?.forEach { dll ->
                     if (dll.isFile && dll.name.endsWith(".dll", ignoreCase = true)) {
-                        runCatching {
-                            dll.copyTo(File(dstDir, dll.name), overwrite = true)
+                        val target = File(dstDir, dll.name)
+                        if (!target.exists() || target.length() != dll.length()) {
+                            runCatching {
+                                dll.copyTo(target, overwrite = true)
+                            }
                         }
                     }
                 }

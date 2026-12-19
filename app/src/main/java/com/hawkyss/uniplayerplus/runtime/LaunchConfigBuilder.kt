@@ -62,6 +62,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         // Box64
         env["BOX64_LOG"] = "0"
+        env["BOX64_NOBANNER"] = "1"
+        env["BOX64_NORCFILES"] = "0"
+        env["BOX64_RCFILE"] = "/opt/box64/default.box64rc"
         if (settings.dynarecEnabled) {
             env["BOX64_DYNAREC"] = "1"
             when (settings.box64Preset) {
@@ -80,7 +83,7 @@ class LaunchConfigBuilder(private val filesDir: File) {
                 else -> { // Equilibrado
                     env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
                     env["BOX64_DYNAREC_FASTNAN"] = "1"
-                    env["BOX64_DYNAREC_FASTROUND"] = "0"
+                    env["BOX64_DYNAREC_FASTROUND"] = "1"
                 }
             }
         } else {
@@ -111,7 +114,8 @@ class LaunchConfigBuilder(private val filesDir: File) {
             "60 FPS" -> "60"
             else -> "0"
         }
-        env["WINEDLLOVERRIDES"] = "d3d11=n,b;d3d10core=n,b;dxgi=n,b;d3d9=n,b"
+        // Deshabilitar winegstreamer, winemenubuilder, Mono y Gecko para evitar pausas de minutos al iniciar
+        env["WINEDLLOVERRIDES"] = "d3d11=n,b;d3d10core=n,b;dxgi=n,b;d3d9=n,b;winegstreamer=d;winemenubuilder.exe=d;mscoree=d;mshtml=d;winedbg.exe=d"
 
         // Audio
         when (settings.audioEngine) {

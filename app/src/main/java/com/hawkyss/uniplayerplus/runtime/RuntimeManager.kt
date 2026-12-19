@@ -166,6 +166,11 @@ class RuntimeManager(private val context: Context) {
                     nestedWine.delete()
                 }
             }
+            // Marcar el prefijo como actualizado para evitar que wineboot tarde minutos re-inicializando
+            val timestampFile = File(prefixDir, ".update-timestamp")
+            if (!timestampFile.exists()) {
+                timestampFile.writeText((System.currentTimeMillis() / 1000L).toString())
+            }
         } catch (_: Exception) {
             // Si falla, Wine creará el prefijo desde cero
         } finally {

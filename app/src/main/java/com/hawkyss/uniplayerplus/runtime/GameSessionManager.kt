@@ -1,6 +1,7 @@
 package com.hawkyss.uniplayerplus.runtime
 
 import android.content.Context
+import android.view.SurfaceHolder
 import com.hawkyss.uniplayerplus.core.GameItem
 import com.hawkyss.uniplayerplus.core.GameSettings
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,8 +33,13 @@ class GameSessionManager(context: Context) {
     private val inputExecutor = Executors.newSingleThreadExecutor()
 
     private var activeProcess: Process? = null
+    private var x11Server: EmbeddedX11Server? = null
+    private var attachedSurfaceHolder: SurfaceHolder? = null
     private val inputPipeFile: File
         get() = File(containerManager.tmpDir, "input.fifo")
+
+    private val _firstFrameReady = MutableStateFlow(false)
+    val firstFrameReady: StateFlow<Boolean> = _firstFrameReady.asStateFlow()
 
     suspend fun ensureBundledContainerIfNeeded(): Result<Float>? {
         var rootfsResult: Result<Float>? = null
@@ -85,8 +91,14 @@ class GameSessionManager(context: Context) {
     private val _containerStatus = MutableStateFlow<ContainerStatus?>(null)
     val containerStatus: StateFlow<ContainerStatus?> = _containerStatus.asStateFlow()
 
+    fun attachSurfaceHolder(holder: SurfaceHolder?) {
+        attachedSurfaceHolder = holder
+        x11Server?.attachSurfaceHolder(holder)
+    }
+
     fun prepareSession(game: GameItem, settings: GameSettings) {
         stopSession()
+        _firstFrameReady.value = false
         _logs.value = emptyList()
         _state.value = SessionState.PREPARING
         appendLog("Preparando sesión autónoma para \"${game.title}\"...")
@@ -145,6 +157,21 @@ class GameSessionManager(context: Context) {
                 return
             }
 
+            // Iniciar servidor X11 embebido antes de lanzar PRoot
+            val (screenW, screenH) = when (settings.resolutionLimit) {
+                "1080p" -> 1920 to 1080
+                else -> 1280 to 720
+            }
+            val server = EmbeddedX11Server(
+                screenWidth = screenW,
+                screenHeight = screenH,
+                onLog = { line -> appendLog(line) },
+                onFirstFrame = { _firstFrameReady.value = true }
+            )
+            server.attachSurfaceHolder(attachedSurfaceHolder)
+            server.start()
+            x11Server = server
+
             // Entorno completo: configurar PATH, WINEPREFIX=/mnt/prefix, HOME, TMPDIR, LANG, TERM y PROOT_TMP_DIR antes de iniciar PRoot
             val processBuilder = ProcessBuilder(prootCommand).apply {
                 redirectErrorStream(true)
@@ -154,7 +181,7 @@ class GameSessionManager(context: Context) {
                 environment()["WINEDLLPATH"] = "/opt/wine/lib/wine:/opt/wine/lib64/wine"
                 environment()["BOX64_PATH"] = "/opt/wine/bin"
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
-                environment()["DISPLAY"] = ":0"
+                environment()["DISPLAY"] = server.displayString
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
                 environment()["VK_ICD_FILENAMES"] = "/opt/driver/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
@@ -208,12 +235,14 @@ class GameSessionManager(context: Context) {
     }
 
     fun sendPointerMove(normalizedX: Float, normalizedY: Float) {
+        x11Server?.sendPointerMove(normalizedX, normalizedY)
         val nx = String.format(Locale.US, "%.4f", normalizedX.coerceIn(0f, 1f))
         val ny = String.format(Locale.US, "%.4f", normalizedY.coerceIn(0f, 1f))
         dispatchInputCommand("MOVE $nx $ny")
     }
 
     fun sendMouseButton(button: String, pressed: Boolean, normalizedX: Float, normalizedY: Float) {
+        x11Server?.sendMouseButton(button, pressed, normalizedX, normalizedY)
         val nx = String.format(Locale.US, "%.4f", normalizedX.coerceIn(0f, 1f))
         val ny = String.format(Locale.US, "%.4f", normalizedY.coerceIn(0f, 1f))
         val phase = if (pressed) "DOWN" else "UP"
@@ -224,6 +253,7 @@ class GameSessionManager(context: Context) {
     }
 
     fun sendKeyEvent(key: String, pressed: Boolean) {
+        x11Server?.sendKeyEvent(key, pressed)
         val phase = if (pressed) "DOWN" else "UP"
         appendLog("KEY -> $key $phase")
         dispatchInputCommand("KEY $key $phase")
@@ -244,6 +274,9 @@ class GameSessionManager(context: Context) {
     }
 
     fun stopSession() {
+        x11Server?.stop()
+        x11Server = null
+        _firstFrameReady.value = false
         activeProcess?.let { proc ->
             try {
                 proc.destroy()
