@@ -175,7 +175,8 @@ class EmbeddedContainerManager(private val context: Context) {
     fun buildStandaloneProotCommandDetailed(
         spec: LaunchSpec,
         gameFolder: String,
-        runtimes: List<RuntimePackage>
+        runtimes: List<RuntimePackage>,
+        forceGlCore: Boolean = false
     ): ProotCommandResult {
         val prootBinary = resolveProotBinary()?.absolutePath
             ?: File(nativeLibDir, "libproot.so").absolutePath
@@ -363,7 +364,10 @@ class EmbeddedContainerManager(private val context: Context) {
                 val unityExtraArgs = if (spec.detection.isUnityProject) {
                     val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
                     val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
-                    listOf("-logFile", "-", "-screen-fullscreen", "0", "-screen-width", wStr, "-screen-height", hStr)
+                    val base = listOf("-logFile", "-", "-screen-fullscreen", "0", "-screen-width", wStr, "-screen-height", hStr)
+                    // -force-glcore: Unity usa WGL/OpenGL Core directamente (opengl32 -> GLX -> Mesa),
+                    // evitando WineD3D D3D11, que no alcanza feature level 10_0/11_0 sobre VirGL.
+                    if (forceGlCore) base + "-force-glcore" else base
                 } else {
                     emptyList()
                 }

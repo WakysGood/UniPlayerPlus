@@ -37,6 +37,9 @@ class GameSessionManager(context: Context) {
     private var x11Server: EmbeddedX11Server? = null
     private var virglServer: VirGLRendererComponent? = null
     private var attachedSurfaceHolder: SurfaceHolder? = null
+    // Juegos cuyo arranque D3D11 (WineD3D) falló: se relanzan con -force-glcore
+    private val glCoreFallbackGames: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile private var glCoreRetryScheduled = false
     private val inputPipeFile: File
         get() = File(containerManager.tmpDir, "input.fifo")
 
@@ -99,6 +102,7 @@ class GameSessionManager(context: Context) {
     }
 
     fun prepareSession(game: GameItem, settings: GameSettings) {
+        glCoreRetryScheduled = false
         stopSession()
         _firstFrameReady.value = false
         _logs.value = emptyList()
@@ -145,11 +149,17 @@ class GameSessionManager(context: Context) {
                 useVirgl = useVirgl
             ) { appendLog(it) }
 
+            // WineD3D sobre VirGL (host GLES) no expone feature level D3D10/11 -> Unity aborta con
+            // "InitializeEngineGraphics failed". Usar OpenGL Core de Unity directamente en ese caso.
+            val gameKey = game.folderPath
+            val forceGlCore = spec.detection.isUnityProject && (useVirgl || gameKey in glCoreFallbackGames)
             val prootResult = containerManager.buildStandaloneProotCommandDetailed(
                 spec = spec,
                 gameFolder = spec.detection.resolvedFolder ?: game.folderPath,
-                runtimes = runtimes
+                runtimes = runtimes,
+                forceGlCore = forceGlCore
             )
+            appendLog("API gráfica Unity: ${if (forceGlCore) "OpenGL Core (-force-glcore)" else "Direct3D 11 (WineD3D)"}")
             val prootCommand = prootResult.args
             appendLog("Modo PRoot: ${prootResult.mode}")
             appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"} | exec=${prootResult.wineExecutable}")
@@ -244,22 +254,37 @@ class GameSessionManager(context: Context) {
                 environment()["TERM"] = "xterm-256color"
             }
 
-            activeProcess = processBuilder.start()
+            val proc = processBuilder.start()
+            activeProcess = proc
             _state.value = SessionState.RUNNING
             appendLog("Proceso PRoot iniciado.")
 
             Thread {
                 try {
-                    activeProcess?.inputStream?.bufferedReader()?.useLines { lines ->
-                        lines.forEach { line -> appendLog(line) }
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            appendLog(line)
+                            if (!forceGlCore && !glCoreRetryScheduled &&
+                                line.contains("InitializeEngineGraphics failed")
+                            ) {
+                                glCoreRetryScheduled = true
+                                glCoreFallbackGames.add(gameKey)
+                                appendLog("D3D11 no disponible: reintentando automáticamente con OpenGL Core (-force-glcore)...")
+                                Thread {
+                                    Thread.sleep(500)
+                                    prepareSession(game, settings)
+                                }.start()
+                            }
+                        }
                     }
-                    val exitCode = activeProcess?.waitFor() ?: -1
+                    val exitCode = proc.waitFor()
+                    if (activeProcess !== proc) return@Thread // sesión reemplazada (reintento)
                     appendLog("Proceso finalizado (código $exitCode).")
                     if (_state.value == SessionState.RUNNING) {
                         _state.value = SessionState.STOPPED
                     }
                 } catch (e: Exception) {
-                    if (_state.value == SessionState.RUNNING) {
+                    if (activeProcess === proc && _state.value == SessionState.RUNNING) {
                         appendLog("ERROR al leer salida: ${e.message}")
                         _state.value = SessionState.ERROR
                     }
