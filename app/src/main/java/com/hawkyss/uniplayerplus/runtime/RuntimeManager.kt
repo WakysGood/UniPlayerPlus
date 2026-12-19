@@ -35,9 +35,57 @@ class RuntimeManager(private val context: Context) {
         return File(baseDir, type.folderName).apply { mkdirs() }
     }
 
+    data class ExtractStats(
+        val files: Int = 0,
+        val symlinks: Int = 0,
+        val hardlinks: Int = 0,
+        val directories: Int = 0,
+        val skippedErrors: Int = 0
+    ) {
+        fun plus(other: ExtractStats): ExtractStats = ExtractStats(
+            files = files + other.files,
+            symlinks = symlinks + other.symlinks,
+            hardlinks = hardlinks + other.hardlinks,
+            directories = directories + other.directories,
+            skippedErrors = skippedErrors + other.skippedErrors
+        )
+
+        fun summary(): String = "$files archivos, $symlinks symlinks, $skippedErrors errores omitidos"
+    }
+
     fun isRootfsInstalled(): Boolean {
         val dir = File(File(context.filesDir, "container"), "rootfs")
         return dir.exists() && (dir.listFiles()?.isNotEmpty() == true)
+    }
+
+    fun hasValidRootfsShell(): Boolean {
+        val dir = File(File(context.filesDir, "container"), "rootfs")
+        val effective = resolveEffectiveRootfsDir(dir)
+        val candidates = listOf("bin/sh", "usr/bin/sh", "bin/bash", "usr/bin/bash")
+        return candidates.any { rel ->
+            val f = File(effective, rel)
+            f.exists() || isSymlink(f)
+        }
+    }
+
+    fun describeRootfsShellDiagnostics(): String {
+        val dir = File(File(context.filesDir, "container"), "rootfs")
+        val effective = resolveEffectiveRootfsDir(dir)
+        val binEntries = File(effective, "bin").listFiles()?.map { it.name }?.sorted()?.take(25)
+        val usrBinEntries = File(effective, "usr/bin").listFiles()?.map { it.name }?.sorted()?.take(25)
+        val binText = binEntries?.joinToString(", ")?.ifBlank { "(vacío)" } ?: "(no existe)"
+        val usrBinText = usrBinEntries?.joinToString(", ")?.ifBlank { "(vacío)" } ?: "(no existe)"
+        return "/bin=[$binText] | /usr/bin=[$usrBinText]"
+    }
+
+    private fun resolveEffectiveRootfsDir(base: File): File {
+        if (File(base, "bin").exists() || File(base, "usr/bin").exists()) return base
+        val children = base.listFiles()?.filter { it.isDirectory } ?: return base
+        return if (children.size == 1 && (File(children[0], "bin").exists() || File(children[0], "usr/bin").exists())) {
+            children[0]
+        } else {
+            base
+        }
     }
 
     fun getRootfsSizeMb(): Float {
@@ -71,7 +119,18 @@ class RuntimeManager(private val context: Context) {
      */
     suspend fun installBundledBaseContainer(
         onStatus: (String) -> Unit = {}
-    ): Result<Float> = withContext(Dispatchers.IO) {
+    ): Result<Float> = reinstallEmbeddedContainer(onStatus).map { it.first }
+
+    /**
+     * Limpia únicamente filesDir/container/rootfs y re-extrae en orden estricto:
+     * 1) rootfs.tzst completo
+     * 2) rootfs_patches.tzst encima (sin limpiar la carpeta)
+     * 3) pulseaudio.tzst en filesDir/container/pulseaudio
+     * Verifica al final que exista /bin/sh, /usr/bin/sh, /bin/bash o /usr/bin/bash.
+     */
+    suspend fun reinstallEmbeddedContainer(
+        onStatus: (String) -> Unit = {}
+    ): Result<Pair<Float, ExtractStats>> = withContext(Dispatchers.IO) {
         if (!hasBundledBaseContainer()) {
             return@withContext Result.failure(
                 Exception("No se encontró assets/$BUNDLED_WINLATOR_DIR/rootfs.tzst en la aplicación.")
@@ -85,36 +144,127 @@ class RuntimeManager(private val context: Context) {
         val tempPulse = File(context.cacheDir, "bundled_pulseaudio.tzst")
 
         try {
-            onStatus("Copiando contenedor base incluido (rootfs.tzst)...")
+            onStatus("Copiando rootfs.tzst incluido...")
             copyAssetToFile("$BUNDLED_WINLATOR_DIR/rootfs.tzst", tempRootfs)
 
-            val rootfsResult = extractRootfsFromArchive(tempRootfs, onStatus)
-            rootfsResult.getOrElse { return@withContext Result.failure(it) }
+            // 1) Limpiar y extraer rootfs.tzst completo primero
+            if (targetRootfs.exists()) {
+                targetRootfs.deleteRecursively()
+            }
+            targetRootfs.mkdirs()
 
-            val canonicalDestDir = targetRootfs.canonicalPath
+            onStatus("Extrayendo rootfs.tzst...")
+            val (rootfsFormat, rootfsStats) = extractArchiveInto(tempRootfs, targetRootfs, targetRootfs.canonicalPath)
+            if (rootfsFormat == ArchiveFormat.UNKNOWN) {
+                return@withContext Result.failure(Exception("Formato no soportado en rootfs.tzst."))
+            }
+            flattenSingleWrapperDirIfNeeded(targetRootfs)
+            var totalStats = rootfsStats
+            onStatus("rootfs.tzst listo (${rootfsStats.summary()}).")
+
+            // 2) Aplicar parches encima SIN limpiar targetRootfs
             if (assetExists("$BUNDLED_WINLATOR_DIR/rootfs_patches.tzst")) {
-                onStatus("Aplicando parches del contenedor (rootfs_patches.tzst)...")
+                onStatus("Aplicando parches (rootfs_patches.tzst)...")
                 copyAssetToFile("$BUNDLED_WINLATOR_DIR/rootfs_patches.tzst", tempPatches)
-                extractArchiveInto(tempPatches, targetRootfs, canonicalDestDir)
+                val (_, patchStats) = extractArchiveInto(tempPatches, targetRootfs, targetRootfs.canonicalPath)
+                totalStats = totalStats.plus(patchStats)
+                onStatus("Parches aplicados (${patchStats.summary()}).")
             }
 
+            // 3) Preparar pulseaudio.tzst en carpeta separada
             if (assetExists("$BUNDLED_WINLATOR_DIR/pulseaudio.tzst")) {
-                onStatus("Preparando audio del contenedor (pulseaudio.tzst)...")
+                onStatus("Preparando audio (pulseaudio.tzst)...")
                 val pulseDir = File(containerDir, "pulseaudio").apply { mkdirs() }
                 copyAssetToFile("$BUNDLED_WINLATOR_DIR/pulseaudio.tzst", tempPulse)
                 extractArchiveInto(tempPulse, pulseDir, pulseDir.canonicalPath)
             }
 
+            // 4) Verificar integridad de shell
+            onStatus("Verificando /bin/sh...")
+            if (!hasValidRootfsShell()) {
+                val diag = describeRootfsShellDiagnostics()
+                prefs.edit().putBoolean(KEY_BUNDLED_ROOTFS_INSTALLED, false).apply()
+                return@withContext Result.failure(
+                    Exception(
+                        "Extracción incompleta: no se encontró /bin/sh, /usr/bin/sh, /bin/bash ni /usr/bin/bash " +
+                            "(${totalStats.summary()}). $diag"
+                    )
+                )
+            }
+
             prefs.edit().putBoolean(KEY_BUNDLED_ROOTFS_INSTALLED, true).apply()
-            Result.success(calculateSizeMb(targetRootfs))
+            Result.success(calculateSizeMb(targetRootfs) to totalStats)
         } catch (e: Exception) {
-            targetRootfs.deleteRecursively()
-            targetRootfs.mkdirs()
             Result.failure(e)
         } finally {
             tempRootfs.takeIf { it.exists() }?.delete()
             tempPatches.takeIf { it.exists() }?.delete()
             tempPulse.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Re-extrae un runtime ya instalado sin borrar su comprimido descargado ni los assets incluidos.
+     */
+    suspend fun reextractRuntime(
+        pkg: RuntimePackage,
+        onStatus: (String) -> Unit = {}
+    ): Result<Pair<RuntimePackage, ExtractStats>> = withContext(Dispatchers.IO) {
+        try {
+            // Caso 1: paquete incluido en assets/winlator/
+            if (!pkg.bundledAssetPath.isNullOrBlank()) {
+                val tempName = sanitizeFileName(pkg.bundledAssetPath.substringAfterLast("/"))
+                val tempFile = File(context.cacheDir, "reextract_$tempName")
+                try {
+                    onStatus("Recargando ${pkg.name}...")
+                    copyAssetToFile(pkg.bundledAssetPath, tempFile)
+                    val targetDir = pkg.extractedPath?.let { File(it) }
+                        ?: File(folderFor(pkg.type), sanitizeFileName(stripArchiveExtension(tempFile.name)))
+                    if (targetDir.exists()) targetDir.deleteRecursively()
+                    targetDir.mkdirs()
+
+                    val (format, stats) = extractArchiveInto(tempFile, targetDir, targetDir.canonicalPath)
+                    if (format == ArchiveFormat.UNKNOWN) {
+                        return@withContext Result.failure(Exception("Formato no soportado (${tempFile.name})."))
+                    }
+                    val updatedPkg = pkg.copy(
+                        installed = true,
+                        sizeMb = calculateSizeMb(targetDir),
+                        extractedPath = targetDir.absolutePath
+                    )
+                    val updatedList = loadInstalledRecords().filterNot { it.id == updatedPkg.id } + updatedPkg
+                    saveInstalledRecords(updatedList)
+                    return@withContext Result.success(updatedPkg to stats)
+                } finally {
+                    tempFile.takeIf { it.exists() }?.delete()
+                }
+            }
+
+            // Caso 2: archivo comprimido local conservado en localPath
+            val localArchive = pkg.localPath?.let { File(it) }?.takeIf { it.exists() }
+            if (localArchive != null && detectArchiveFormat(localArchive) != ArchiveFormat.UNKNOWN) {
+                onStatus("Re-extrayendo ${localArchive.name}...")
+                val targetDir = pkg.extractedPath?.let { File(it) }
+                    ?: File(folderFor(pkg.type), sanitizeFileName(stripArchiveExtension(localArchive.name)))
+                if (targetDir.exists()) targetDir.deleteRecursively()
+                targetDir.mkdirs()
+
+                val (_, stats) = extractArchiveInto(localArchive, targetDir, targetDir.canonicalPath)
+                val updatedPkg = pkg.copy(
+                    installed = true,
+                    sizeMb = calculateSizeMb(targetDir),
+                    extractedPath = targetDir.absolutePath
+                )
+                val updatedList = loadInstalledRecords().filterNot { it.id == updatedPkg.id } + updatedPkg
+                saveInstalledRecords(updatedList)
+                return@withContext Result.success(updatedPkg to stats)
+            }
+
+            Result.failure(
+                Exception("No se encontró el archivo comprimido original de ${pkg.name} para re-extraer.")
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -323,7 +473,7 @@ class RuntimeManager(private val context: Context) {
         val canonicalDestDir = targetRootfs.canonicalPath
         try {
             onStatus("Extrayendo rootfs (${archiveFile.name})...")
-            val format = extractArchiveInto(archiveFile, targetRootfs, canonicalDestDir)
+            val (format, _) = extractArchiveInto(archiveFile, targetRootfs, canonicalDestDir)
             if (format == ArchiveFormat.UNKNOWN) {
                 targetRootfs.deleteRecursively()
                 targetRootfs.mkdirs()
@@ -334,6 +484,12 @@ class RuntimeManager(private val context: Context) {
 
             // Si el archivo comprimido venía envuelto en una sola subcarpeta (ej. ubuntu-rootfs/bin), aplanar
             flattenSingleWrapperDirIfNeeded(targetRootfs)
+            if (!hasValidRootfsShell()) {
+                val diag = describeRootfsShellDiagnostics()
+                return@withContext Result.failure(
+                    Exception("Rootfs incompleto: no se encontró /bin/sh ni /usr/bin/sh. $diag")
+                )
+            }
             Result.success(calculateSizeMb(targetRootfs))
         } catch (e: Exception) {
             targetRootfs.deleteRecursively()
@@ -578,7 +734,7 @@ class RuntimeManager(private val context: Context) {
 
         try {
             onStatus("Extrayendo ${archiveFile.name}...")
-            val format = extractArchiveInto(archiveFile, destDir, canonicalDestDir)
+            val (format, _) = extractArchiveInto(archiveFile, destDir, canonicalDestDir)
             if (format == ArchiveFormat.UNKNOWN) {
                 destDir.deleteRecursively()
                 return@withContext Result.failure(
@@ -763,64 +919,137 @@ class RuntimeManager(private val context: Context) {
         }
     }
 
-    private fun extractTar(tar: TarArchiveInputStream, destDir: File, canonicalDestDir: String) {
-        val canonicalPrefix = canonicalDestDir + File.separator
-        var entry: TarArchiveEntry? = tar.nextEntry
+    private fun extractTar(tar: TarArchiveInputStream, destDir: File, canonicalDestDir: String): ExtractStats {
+        var files = 0
+        var symlinks = 0
+        var hardlinks = 0
+        var directories = 0
+        var skippedErrors = 0
         val buffer = ByteArray(16 * 1024)
+
+        var entry: TarArchiveEntry? = tar.nextEntry
         while (entry != null) {
-            val outFile = File(destDir, entry.name)
-            val canonicalTarget = outFile.canonicalPath
-            if (canonicalTarget != canonicalDestDir && !canonicalTarget.startsWith(canonicalPrefix)) {
-                throw SecurityException("Entrada TAR inválida (Zip Slip): ${entry.name}")
-            }
-            if (entry.isDirectory) {
-                outFile.mkdirs()
-            } else if (entry.isSymbolicLink) {
-                outFile.parentFile?.mkdirs()
-                runCatching {
-                    if (outFile.exists() || isSymlink(outFile)) {
-                        outFile.delete()
-                    }
-                    Os.symlink(entry.linkName, outFile.absolutePath)
+            try {
+                // Normalización léxica para prevenir Zip Slip SIN seguir symlinks legítimos de Linux
+                val safeRelative = sanitizeTarEntryPath(entry.name)
+                if (safeRelative == null) {
+                    skippedErrors++
+                    entry = tar.nextEntry
+                    continue
                 }
-            } else if (entry.isLink) {
-                val linkTarget = File(destDir, entry.linkName)
-                val canonicalLink = linkTarget.canonicalPath
-                if (canonicalLink == canonicalDestDir || canonicalLink.startsWith(canonicalPrefix)) {
+                if (safeRelative.isEmpty()) {
+                    entry = tar.nextEntry
+                    continue
+                }
+                val outFile = File(destDir, safeRelative)
+
+                if (entry.isDirectory) {
                     outFile.parentFile?.mkdirs()
-                    runCatching {
+                    if (outFile.mkdirs() || outFile.isDirectory) {
+                        directories++
+                    }
+                } else if (entry.isSymbolicLink) {
+                    outFile.parentFile?.mkdirs()
+                    try {
                         if (outFile.exists() || isSymlink(outFile)) {
                             outFile.delete()
                         }
+                        Os.symlink(entry.linkName, outFile.absolutePath)
+                        symlinks++
+                    } catch (_: Exception) {
+                        skippedErrors++
+                    }
+                } else if (entry.isLink) {
+                    val safeLinkRel = sanitizeTarEntryPath(entry.linkName)
+                    if (safeLinkRel.isNullOrEmpty()) {
+                        skippedErrors++
+                    } else {
+                        val linkTarget = File(destDir, safeLinkRel)
+                        outFile.parentFile?.mkdirs()
                         try {
+                            if (outFile.exists() || isSymlink(outFile)) {
+                                outFile.delete()
+                            }
                             Os.link(linkTarget.absolutePath, outFile.absolutePath)
+                            hardlinks++
                         } catch (_: Exception) {
-                            if (linkTarget.isFile) {
-                                linkTarget.copyTo(outFile, overwrite = true)
-                                if ((entry.mode and 0b001_001_001) != 0) {
-                                    outFile.setExecutable(true, false)
+                            try {
+                                if (linkTarget.isFile) {
+                                    linkTarget.copyTo(outFile, overwrite = true)
+                                    hardlinks++
+                                    if ((entry.mode and 0b001_001_001) != 0) {
+                                        try {
+                                            outFile.setExecutable(true, false)
+                                        } catch (_: Exception) {
+                                        }
+                                    }
+                                } else {
+                                    skippedErrors++
                                 }
+                            } catch (_: Exception) {
+                                skippedErrors++
                             }
                         }
                     }
-                }
-            } else {
-                outFile.parentFile?.mkdirs()
-                if (isSymlink(outFile)) {
-                    outFile.delete()
-                }
-                outFile.outputStream().use { out ->
-                    var read: Int
-                    while (tar.read(buffer).also { read = it } != -1) {
-                        out.write(buffer, 0, read)
+                } else {
+                    outFile.parentFile?.mkdirs()
+                    if (isSymlink(outFile)) {
+                        try {
+                            outFile.delete()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    outFile.outputStream().use { out ->
+                        var read: Int
+                        while (tar.read(buffer).also { read = it } != -1) {
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                    files++
+                    if ((entry.mode and 0b001_001_001) != 0) {
+                        try {
+                            outFile.setExecutable(true, false)
+                        } catch (_: Exception) {
+                        }
                     }
                 }
-                if ((entry.mode and 0b001_001_001) != 0) {
-                    outFile.setExecutable(true, false)
-                }
+            } catch (_: Exception) {
+                skippedErrors++
             }
-            entry = tar.nextEntry
+            entry = try {
+                tar.nextEntry
+            } catch (_: Exception) {
+                null
+            }
         }
+        return ExtractStats(
+            files = files,
+            symlinks = symlinks,
+            hardlinks = hardlinks,
+            directories = directories,
+            skippedErrors = skippedErrors
+        )
+    }
+
+    /**
+     * Normaliza rutas TAR de forma léxica (sin seguir symlinks en disco).
+     * Devuelve null si la ruta intenta salir del directorio destino (Zip Slip).
+     */
+    private fun sanitizeTarEntryPath(rawName: String): String? {
+        val trimmed = rawName.replace('\\', '/').trimStart('/')
+        val parts = trimmed.split('/')
+        val normalized = ArrayList<String>(parts.size)
+        for (part in parts) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> {
+                    if (normalized.isEmpty()) return null
+                    normalized.removeAt(normalized.lastIndex)
+                }
+                else -> normalized.add(part)
+            }
+        }
+        return normalized.joinToString("/")
     }
 
     private fun isSymlink(file: File): Boolean {
@@ -836,10 +1065,13 @@ class RuntimeManager(private val context: Context) {
         archiveFile: File,
         destDir: File,
         canonicalDestDir: String
-    ): ArchiveFormat {
+    ): Pair<ArchiveFormat, ExtractStats> {
         val format = detectArchiveFormat(archiveFile)
-        when (format) {
-            ArchiveFormat.ZIP -> extractZip(archiveFile, destDir, canonicalDestDir)
+        val stats = when (format) {
+            ArchiveFormat.ZIP -> {
+                extractZip(archiveFile, destDir, canonicalDestDir)
+                ExtractStats()
+            }
             ArchiveFormat.TAR_GZ -> {
                 BufferedInputStream(archiveFile.inputStream()).use { raw ->
                     GZIPInputStream(raw).use { gz ->
@@ -874,9 +1106,9 @@ class RuntimeManager(private val context: Context) {
                     }
                 }
             }
-            ArchiveFormat.UNKNOWN -> Unit
+            ArchiveFormat.UNKNOWN -> ExtractStats()
         }
-        return format
+        return format to stats
     }
 
     private enum class ArchiveFormat {

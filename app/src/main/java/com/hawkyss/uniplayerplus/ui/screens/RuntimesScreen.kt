@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import com.hawkyss.uniplayerplus.runtime.RuntimeManager
 import com.hawkyss.uniplayerplus.runtime.RuntimePackage
 import com.hawkyss.uniplayerplus.runtime.RuntimeType
+import com.hawkyss.uniplayerplus.ui.theme.UniWarning
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
@@ -76,6 +78,7 @@ fun RuntimesScreen(
 
     var runtimes by remember { mutableStateOf(runtimeManager.listRuntimes()) }
     var rootfsInstalled by remember { mutableStateOf(runtimeManager.isRootfsInstalled()) }
+    var rootfsValidShell by remember { mutableStateOf(runtimeManager.hasValidRootfsShell()) }
     var rootfsSizeMb by remember { mutableStateOf(runtimeManager.getRootfsSizeMb()) }
     val hasBundledContainer = remember(runtimeManager) { runtimeManager.hasBundledBaseContainer() }
     var showAddMenuDialog by remember { mutableStateOf(false) }
@@ -91,6 +94,7 @@ fun RuntimesScreen(
 
     fun refreshRootfsStatus() {
         rootfsInstalled = runtimeManager.isRootfsInstalled()
+        rootfsValidShell = runtimeManager.hasValidRootfsShell()
         rootfsSizeMb = runtimeManager.getRootfsSizeMb()
     }
 
@@ -198,25 +202,52 @@ fun RuntimesScreen(
         }
     }
 
-    fun startBundledRootfsInstall() {
+    fun startBundledRootfsInstall(isReload: Boolean = false) {
         if (isBusy) return
         isBusy = true
         busyProgress = -1
-        busyStatus = "Instalando contenedor base incluido..."
+        busyStatus = if (isReload) "Recargando contenedor base..." else "Instalando contenedor base incluido..."
         scope.launch {
-            val result = runtimeManager.installBundledBaseContainer(
+            val result = runtimeManager.reinstallEmbeddedContainer(
+                onStatus = { status -> busyStatus = status }
+            )
+            isBusy = false
+            busyProgress = -1
+            busyStatus = ""
+            refreshRootfsStatus()
+            result.fold(
+                onSuccess = { (sizeMb, stats) ->
+                    showMessage(
+                        "Contenedor base listo (${String.format(Locale.US, "%.1f MB", sizeMb)} · ${stats.summary()})"
+                    )
+                },
+                onFailure = { err ->
+                    showMessage("Error rootfs: ${err.message ?: "falló la extracción"}")
+                }
+            )
+        }
+    }
+
+    fun startReextractRuntime(pkg: RuntimePackage) {
+        if (isBusy) return
+        isBusy = true
+        busyProgress = -1
+        busyStatus = "Recargando ${pkg.name}..."
+        scope.launch {
+            val result = runtimeManager.reextractRuntime(
+                pkg = pkg,
                 onStatus = { status -> busyStatus = status }
             )
             isBusy = false
             busyProgress = -1
             busyStatus = ""
             result.fold(
-                onSuccess = { sizeMb ->
-                    refreshRootfsStatus()
-                    showMessage("Contenedor base instalado (${String.format(Locale.US, "%.1f MB", sizeMb)})")
+                onSuccess = { (updatedPkg, stats) ->
+                    runtimes = runtimeManager.listRuntimes()
+                    showMessage("Recargado ${updatedPkg.name} (${stats.summary()})")
                 },
                 onFailure = { err ->
-                    showMessage("Error al instalar contenedor incluido: ${err.message ?: "falló la extracción"}")
+                    showMessage("Error al recargar: ${err.message ?: "no disponible"}")
                 }
             )
         }
@@ -382,10 +413,12 @@ fun RuntimesScreen(
                 item(key = "card_rootfs") {
                     RootfsCard(
                         installed = rootfsInstalled,
+                        hasValidShell = rootfsValidShell,
                         sizeMb = rootfsSizeMb,
                         hasBundledContainer = hasBundledContainer,
                         isBusy = isBusy,
-                        onInstallBundled = { startBundledRootfsInstall() },
+                        onInstallBundled = { startBundledRootfsInstall(isReload = false) },
+                        onReload = { startBundledRootfsInstall(isReload = true) },
                         onImportLocal = { rootfsPicker.launch(arrayOf("*/*")) },
                         onDownloadUrl = { showRootfsUrlDialog = true },
                         onDelete = {
@@ -411,6 +444,7 @@ fun RuntimesScreen(
                                 pkg = pkg,
                                 isBusy = isBusy,
                                 onDownload = { startDownload(pkg) },
+                                onReload = { startReextractRuntime(pkg) },
                                 onDelete = {
                                     runtimeManager.deleteRuntime(pkg)
                                     runtimes = runtimeManager.listRuntimes()
@@ -602,10 +636,12 @@ fun RuntimesScreen(
 @Composable
 private fun RootfsCard(
     installed: Boolean,
+    hasValidShell: Boolean,
     sizeMb: Float,
     hasBundledContainer: Boolean,
     isBusy: Boolean,
     onInstallBundled: () -> Unit,
+    onReload: () -> Unit,
     onImportLocal: () -> Unit,
     onDownloadUrl: () -> Unit,
     onDelete: () -> Unit
@@ -644,18 +680,33 @@ private fun RootfsCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(modifier = Modifier.width(8.dp))
+                    val statusText = when {
+                        !installed -> "No instalado"
+                        !hasValidShell -> "Incompleto — falta /bin/sh"
+                        else -> "Instalado"
+                    }
+                    val statusColor = when {
+                        !installed -> MaterialTheme.colorScheme.onSurfaceVariant
+                        !hasValidShell -> UniWarning
+                        else -> MaterialTheme.colorScheme.primary
+                    }
                     Text(
-                        text = if (installed) "Instalado" else "No instalado",
+                        text = statusText,
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (installed) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                        color = statusColor
                     )
                 }
             }
             if (installed) {
+                if (hasBundledContainer) {
+                    IconButton(onClick = onReload, enabled = !isBusy) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Recargar rootfs",
+                            tint = if (!hasValidShell) UniWarning else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 IconButton(onClick = onDelete, enabled = !isBusy) {
                     Icon(
                         imageVector = Icons.Rounded.DeleteOutline,
@@ -885,6 +936,7 @@ private fun RuntimeCard(
     pkg: RuntimePackage,
     isBusy: Boolean,
     onDownload: () -> Unit,
+    onReload: () -> Unit,
     onDelete: () -> Unit
 ) {
     val sizeText = remember(pkg.sizeMb) {
@@ -927,6 +979,15 @@ private fun RuntimeCard(
             }
         }
         if (pkg.installed) {
+            if (!pkg.bundledAssetPath.isNullOrBlank() || !pkg.localPath.isNullOrBlank()) {
+                IconButton(onClick = onReload, enabled = !isBusy) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Recargar runtime",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             IconButton(onClick = onDelete, enabled = !isBusy) {
                 Icon(
                     imageVector = Icons.Rounded.DeleteOutline,
