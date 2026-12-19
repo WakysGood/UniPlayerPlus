@@ -36,7 +36,14 @@ class GameSessionManager(context: Context) {
         get() = File(containerManager.tmpDir, "input.fifo")
 
     suspend fun ensureBundledContainerIfNeeded(): Result<Float>? {
-        if (runtimeManager.isRootfsInstalled() || !containerManager.hasBundledBaseContainer()) {
+        if (runtimeManager.isRootfsInstalled()) {
+            if (containerManager.resolveShellBinary() == null) {
+                appendLog("WARN: rootfs existente sin /bin/sh (faltan symlinks). Re-extrae el contenedor base en Runtimes.")
+                appendLog("DIAG: ${containerManager.describeMissingShellDiagnostics()}")
+            }
+            return null
+        }
+        if (!containerManager.hasBundledBaseContainer()) {
             return null
         }
         _state.value = SessionState.PREPARING
@@ -103,6 +110,13 @@ class GameSessionManager(context: Context) {
             val missingContainer = status.missingContainerComponents
             val missingRuntimes = status.missingRuntimes
 
+            if (containerManager.resolveShellBinary() == null) {
+                appendLog("ERROR: /bin/sh no encontrado dentro del rootfs.")
+                appendLog("DIAG: ${containerManager.describeMissingShellDiagnostics()}")
+            } else {
+                appendLog("Shell detectado en rootfs: ${containerManager.resolveShellBinary()}")
+            }
+
             if (missingContainer.isNotEmpty() || missingRuntimes.isNotEmpty()) {
                 missingContainer.forEach { appendLog("CONTENEDOR FALTANTE: $it") }
                 missingRuntimes.forEach { appendLog("RUNTIME FALTANTE: ${it.displayName}") }
@@ -111,12 +125,17 @@ class GameSessionManager(context: Context) {
                 return
             }
 
-            // Entorno completo: preparar ProcessBuilder con salida combinada para captura en vivo
+            // Entorno completo: configurar PATH, HOME, TMPDIR, LANG, TERM y PROOT_TMP_DIR antes de iniciar PRoot
             val processBuilder = ProcessBuilder(prootCommand).apply {
                 redirectErrorStream(true)
+                environment().putAll(spec.environmentVariables)
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
-                environment().putAll(spec.environmentVariables)
+                environment()["PATH"] = EmbeddedContainerManager.DEFAULT_PROOT_PATH
+                environment()["HOME"] = "/root"
+                environment()["TMPDIR"] = "/tmp"
+                environment()["LANG"] = "en_US.UTF-8"
+                environment()["TERM"] = "xterm-256color"
             }
 
             activeProcess = processBuilder.start()

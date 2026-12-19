@@ -3,6 +3,7 @@ package com.hawkyss.uniplayerplus.runtime
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.system.Os
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import com.github.luben.zstd.ZstdInputStream
@@ -774,19 +775,60 @@ class RuntimeManager(private val context: Context) {
             }
             if (entry.isDirectory) {
                 outFile.mkdirs()
-            } else if (!entry.isSymbolicLink && !entry.isLink) {
+            } else if (entry.isSymbolicLink) {
                 outFile.parentFile?.mkdirs()
+                runCatching {
+                    if (outFile.exists() || isSymlink(outFile)) {
+                        outFile.delete()
+                    }
+                    Os.symlink(entry.linkName, outFile.absolutePath)
+                }
+            } else if (entry.isLink) {
+                val linkTarget = File(destDir, entry.linkName)
+                val canonicalLink = linkTarget.canonicalPath
+                if (canonicalLink == canonicalDestDir || canonicalLink.startsWith(canonicalPrefix)) {
+                    outFile.parentFile?.mkdirs()
+                    runCatching {
+                        if (outFile.exists() || isSymlink(outFile)) {
+                            outFile.delete()
+                        }
+                        try {
+                            Os.link(linkTarget.absolutePath, outFile.absolutePath)
+                        } catch (_: Exception) {
+                            if (linkTarget.isFile) {
+                                linkTarget.copyTo(outFile, overwrite = true)
+                                if ((entry.mode and 0b001_001_001) != 0) {
+                                    outFile.setExecutable(true, false)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                outFile.parentFile?.mkdirs()
+                if (isSymlink(outFile)) {
+                    outFile.delete()
+                }
                 outFile.outputStream().use { out ->
                     var read: Int
                     while (tar.read(buffer).also { read = it } != -1) {
                         out.write(buffer, 0, read)
                     }
                 }
-                if ((entry.mode and 0x49) != 0) {
+                if ((entry.mode and 0b001_001_001) != 0) {
                     outFile.setExecutable(true, false)
                 }
             }
             entry = tar.nextEntry
+        }
+    }
+
+    private fun isSymlink(file: File): Boolean {
+        return try {
+            val st = Os.lstat(file.absolutePath)
+            (st.st_mode and 0xF000) == 0xA000
+        } catch (_: Exception) {
+            false
         }
     }
 

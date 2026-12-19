@@ -4,8 +4,13 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
+import android.os.Build
 import android.view.SurfaceView
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -59,7 +64,6 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.SportsEsports
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.VideogameAssetOff
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -169,10 +173,8 @@ fun GameSessionScreen(
     val launchSpec by sessionManager.launchSpec.collectAsState()
     val containerStatus by sessionManager.containerStatus.collectAsState()
 
-    // Estados de interfaz
-    var controlsVisible by remember(currentSettings.touchControlsEnabled, currentSettings.visualNovelMode) {
-        mutableStateOf(currentSettings.touchControlsEnabled || currentSettings.visualNovelMode)
-    }
+    // Estados de interfaz (todo oculto por defecto menos el botón de control/gamepad)
+    var controlsVisible by remember { mutableStateOf(false) }
     var editMode by remember { mutableStateOf(false) }
     var editingTargetId by remember { mutableStateOf<String?>(null) }
     var showQuickMenu by remember { mutableStateOf(false) }
@@ -220,16 +222,46 @@ fun GameSessionScreen(
         }
     }
 
-    // Orientación durante la sesión y restauración al salir
+    // Orientación durante la sesión y pantalla completa inmersiva real
     val previousOrientation = remember(activity) { activity?.requestedOrientation }
     LaunchedEffect(activity, orientationMode) {
         if (activity != null) {
             activity.requestedOrientation = orientationMode.androidOrientation
         }
     }
-    DisposableEffect(activity) {
+    DisposableEffect(Unit) {
+        val window = activity?.window
+        val insetsController = window?.let { WindowCompat.getInsetsController(it, view) }
+        val previousCutoutMode = if (window != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else {
+            null
+        }
+
+        if (window != null) {
+            insetsController?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            insetsController?.hide(WindowInsetsCompat.Type.systemBars())
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                window.attributes = window.attributes.apply {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+
         onDispose {
             sessionManager.stopSession()
+            if (window != null) {
+                insetsController?.show(WindowInsetsCompat.Type.systemBars())
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && previousCutoutMode != null) {
+                    window.attributes = window.attributes.apply {
+                        layoutInDisplayCutoutMode = previousCutoutMode
+                    }
+                }
+            }
             if (activity != null && previousOrientation != null) {
                 activity.requestedOrientation = previousOrientation
             }
@@ -811,46 +843,55 @@ fun GameSessionScreen(
             }
         }
 
-        // 2. Barra vertical derecha (4 botones cuadrados redondeados translúcidos #1E1E1E al ~75%)
+        // 2. Barra vertical en esquina superior derecha (todo oculto por defecto menos gamepad)
         Column(
             modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 10.dp),
+                .align(Alignment.TopEnd)
+                .padding(top = 12.dp, end = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             RightToolbarButton(
-                icon = if (controlsVisible) Icons.Rounded.SportsEsports else Icons.Rounded.VideogameAssetOff,
+                icon = Icons.Rounded.SportsEsports,
                 contentDescription = if (controlsVisible) "Ocultar controles" else "Mostrar controles",
                 active = controlsVisible,
-                onClick = { controlsVisible = !controlsVisible }
-            )
-            RightToolbarButton(
-                icon = Icons.Rounded.Edit,
-                contentDescription = "Editar botones",
-                active = editMode,
                 onClick = {
-                    editMode = !editMode
-                    if (editMode) {
-                        controlsVisible = true
-                        showQuickMenu = false
-                    } else {
+                    val next = !controlsVisible
+                    controlsVisible = next
+                    if (!next) {
+                        editMode = false
                         editingTargetId = null
                     }
                 }
             )
-            RightToolbarButton(
-                icon = Icons.Rounded.AutoAwesome,
-                contentDescription = "Menú rápido",
-                active = showQuickMenu,
-                onClick = { showQuickMenu = !showQuickMenu }
-            )
-            RightToolbarButton(
-                icon = Icons.Rounded.Keyboard,
-                contentDescription = "Teclado virtual",
-                active = virtualKeyboardVisible,
-                onClick = { toggleSystemKeyboard() }
-            )
+            if (controlsVisible || editMode) {
+                RightToolbarButton(
+                    icon = Icons.Rounded.Edit,
+                    contentDescription = "Editar botones",
+                    active = editMode,
+                    onClick = {
+                        editMode = !editMode
+                        if (editMode) {
+                            controlsVisible = true
+                            showQuickMenu = false
+                        } else {
+                            editingTargetId = null
+                        }
+                    }
+                )
+                RightToolbarButton(
+                    icon = Icons.Rounded.AutoAwesome,
+                    contentDescription = "Menú rápido",
+                    active = showQuickMenu,
+                    onClick = { showQuickMenu = !showQuickMenu }
+                )
+                RightToolbarButton(
+                    icon = Icons.Rounded.Keyboard,
+                    contentDescription = "Teclado virtual",
+                    active = virtualKeyboardVisible,
+                    onClick = { toggleSystemKeyboard() }
+                )
+            }
         }
 
         // 3. Menú rápido flotante centrado
