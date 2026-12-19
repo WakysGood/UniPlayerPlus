@@ -222,12 +222,17 @@ class EmbeddedContainerManager(private val context: Context) {
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
 
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
-        val ldLinuxHost = File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1").takeIf { it.exists() }
-            ?: File(effectiveRootfs, "lib/ld-linux-aarch64.so.1").takeIf { it.exists() }
-        if (ldLinuxHost != null) {
-            // Bind puntual (no circular) del loader glibc para que box64 pueda re-ejecutarse en hijos (wine/wineserver)
+        val usrLibHost = File(effectiveRootfs, "usr/lib")
+        val etcHost = File(effectiveRootfs, "etc")
+        if (usrLibHost.isDirectory) {
+            // Winlator glibc tiene --prefix=/data/data/com.winlator/files/rootfs:
+            // montar usr/lib y etc en esa ruta para que ld-linux encuentre libc.so.6 y ld.so.cache
             args.add("-b")
-            args.add("${ldLinuxHost.absolutePath}:/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1")
+            args.add("${usrLibHost.absolutePath}:/data/data/com.winlator/files/rootfs/lib")
+        }
+        if (etcHost.isDirectory) {
+            args.add("-b")
+            args.add("${etcHost.absolutePath}:/data/data/com.winlator/files/rootfs/etc")
         }
         // Solo montar wineDir sobre /opt/wine si realmente contiene bin/wine (evita ocultar el Wine integrado del rootfs)
         if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
@@ -331,13 +336,13 @@ class EmbeddedContainerManager(private val context: Context) {
                     hasGlibcLoader && box64Bin != null && wineBin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
-                        "--library-path", "/usr/lib:/lib",
+                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
                         box64Bin, wineBin, gameExe
                     )
                     hasGlibcLoader && box64Bin != null -> listOf(
                         "-w", "/mnt/game",
                         loaderPath,
-                        "--library-path", "/usr/lib:/lib",
+                        "--library-path", "/data/data/com.winlator/files/rootfs/lib:/usr/lib:/lib",
                         box64Bin, gameExe
                     )
                     box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe)
