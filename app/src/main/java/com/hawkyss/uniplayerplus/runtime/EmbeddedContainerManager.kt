@@ -196,12 +196,19 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("$gameFolder:/mnt/game")
         }
 
-        val wineDir = runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() }
+        val rawWineDir = runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() }
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
+        val wineDir = resolveNestedWineDir(rawWineDir)
         val box64Dir = runtimes.firstOrNull { it.type == RuntimeType.BOX64 && it.installed && !it.extractedPath.isNullOrBlank() }
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
 
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
+        // Vincular el rootfs en la ruta hardcoded de Winlator para que PT_INTERP de box64
+        // (/data/data/com.winlator/files/rootfs/lib/ld-linux-aarch64.so.1) exista dentro de PRoot
+        args.add("-b")
+        args.add("${effectiveRootfs.absolutePath}:/data/data/com.winlator/files/rootfs")
+
+        // Solo montar wineDir sobre /opt/wine si realmente contiene bin/wine (evita ocultar el Wine integrado del rootfs)
         if (wineDir != null && !wineDir.absolutePath.startsWith(rootfsPrefix)) {
             args.add("-b")
             args.add("${wineDir.absolutePath}:/opt/wine")
@@ -273,9 +280,32 @@ class EmbeddedContainerManager(private val context: Context) {
                 )
             }
             box64Bin != null || wineBin != null -> {
-                mode = "shell=direct-exec"
+                val hasGlibcLoader = File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1").exists() ||
+                    File(effectiveRootfs, "lib/ld-linux-aarch64.so.1").exists()
+                val loaderPath = if (File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1").exists()) {
+                    "/usr/lib/ld-linux-aarch64.so.1"
+                } else {
+                    "/lib/ld-linux-aarch64.so.1"
+                }
+                mode = if (hasGlibcLoader && box64Bin != null) {
+                    "shell=direct-exec (ld-linux)"
+                } else {
+                    "shell=direct-exec"
+                }
                 val gameExe = "/mnt/game/${spec.detection.executableName}"
                 val directCmd = when {
+                    hasGlibcLoader && box64Bin != null && wineBin != null -> listOf(
+                        "-w", "/mnt/game",
+                        loaderPath,
+                        "--library-path", "/usr/lib:/lib",
+                        box64Bin, wineBin, gameExe
+                    )
+                    hasGlibcLoader && box64Bin != null -> listOf(
+                        "-w", "/mnt/game",
+                        loaderPath,
+                        "--library-path", "/usr/lib:/lib",
+                        box64Bin, gameExe
+                    )
                     box64Bin != null && wineBin != null -> listOf("-w", "/mnt/game", box64Bin, wineBin, gameExe)
                     wineBin != null -> listOf("-w", "/mnt/game", wineBin, gameExe)
                     else -> listOf("-w", "/mnt/game", box64Bin!!, gameExe)
@@ -305,6 +335,17 @@ class EmbeddedContainerManager(private val context: Context) {
             wineExecutable = wineExecOk,
             box64Executable = box64ExecOk
         )
+    }
+
+    private fun resolveNestedWineDir(dir: File?): File? {
+        if (dir == null || !dir.isDirectory) return null
+        val markers = listOf("bin/wine", "bin/wine64", "usr/bin/wine", "wine", "wine64")
+        if (markers.any { File(dir, it).exists() }) return dir
+        val subDirs = dir.listFiles()?.filter { it.isDirectory }.orEmpty()
+        for (sub in subDirs) {
+            if (markers.any { File(sub, it).exists() }) return sub
+        }
+        return null
     }
 
     private fun resolveHostBinary(

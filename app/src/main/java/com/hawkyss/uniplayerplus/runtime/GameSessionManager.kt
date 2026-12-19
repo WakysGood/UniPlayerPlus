@@ -128,6 +128,9 @@ class GameSessionManager(context: Context) {
                 redirectErrorStream(true)
                 environment().putAll(spec.environmentVariables)
                 environment()["WINEPREFIX"] = "/mnt/prefix"
+                environment()["WINELOADER"] = "/opt/wine/bin/wine"
+                environment()["BOX64_PATH"] = "/opt/wine/bin"
+                environment()["BOX64_LD_LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/opt/wine/lib:/opt/wine/lib64"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
                 environment()["PATH"] = "/opt/wine/bin:/opt/box64/usr/local/bin:/opt/box64/bin:/opt/box64:${EmbeddedContainerManager.DEFAULT_PROOT_PATH}"
