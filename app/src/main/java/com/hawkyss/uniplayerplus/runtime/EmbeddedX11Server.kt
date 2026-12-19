@@ -256,7 +256,6 @@ class EmbeddedX11Server(
                 sendConnectionSetupSuccess(order)
                 onLog("Cliente X11 conectado (${socket.inetAddress.hostAddress}).")
 
-                var loggedOps = 0
                 while (running.get() && !socket.isClosed) {
                     val header = ByteArray(4)
                     input.readFully(header)
@@ -267,10 +266,6 @@ class EmbeddedX11Server(
                     val body = ByteArray(bodyLen)
                     if (bodyLen > 0) input.readFully(body)
                     seq++
-                    if (loggedOps < 25) {
-                        loggedOps++
-                        onLog("X11 op=$opcode len=$lengthWords")
-                    }
                     handleRequest(opcode, dataByte, body, order)
                 }
             } catch (_: Exception) {
@@ -544,6 +539,38 @@ class EmbeddedX11Server(
                     reply.put(ByteArray(32))
                     sendBytes(reply.array())
                 }
+                47 -> { // QueryFont
+                    val reply = ByteBuffer.allocate(60).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(7)
+                    reply.put(ByteArray(52))
+                    sendBytes(reply.array())
+                }
+                48 -> { // QueryTextExtents
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                49 -> { // ListFonts
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(0) // nFonts = 0
+                    reply.put(ByteArray(22))
+                    sendBytes(reply.array())
+                }
+                50 -> { // ListFontsWithInfo
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
+                52 -> { // GetFontPath
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(0)
+                    reply.put(ByteArray(22))
+                    sendBytes(reply.array())
+                }
                 38 -> { // QueryPointer
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(1) // same-screen = true
@@ -665,6 +692,58 @@ class EmbeddedX11Server(
                         }
                     }
                 }
+                84 -> { // AllocColor
+                    bb.int // cmap
+                    val r = bb.short.toInt() and 0xFFFF
+                    val g = bb.short.toInt() and 0xFFFF
+                    val b = bb.short.toInt() and 0xFFFF
+                    val pixel = ((r shr 8) shl 16) or ((g shr 8) shl 8) or (b shr 8)
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(r.toShort()).putShort(g.toShort()).putShort(b.toShort()).putShort(0)
+                    reply.putInt(pixel)
+                    reply.put(ByteArray(12))
+                    sendBytes(reply.array())
+                }
+                85 -> { // AllocNamedColor
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putInt(0x00FFFFFF)
+                    reply.putShort(-1).putShort(-1).putShort(-1)
+                    reply.putShort(-1).putShort(-1).putShort(-1)
+                    reply.put(ByteArray(8))
+                    sendBytes(reply.array())
+                }
+                91 -> { // QueryColors
+                    bb.int // cmap
+                    val count = (bb.remaining() / 4).coerceAtLeast(0)
+                    val reply = ByteBuffer.allocate(32 + count * 8).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(count * 2)
+                    reply.putShort(count.toShort())
+                    reply.put(ByteArray(22))
+                    repeat(count) {
+                        reply.putShort(0).putShort(0).putShort(0).putShort(0)
+                    }
+                    sendBytes(reply.array())
+                }
+                92 -> { // LookupColor
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(-1).putShort(-1).putShort(-1)
+                    reply.putShort(-1).putShort(-1).putShort(-1)
+                    reply.put(ByteArray(12))
+                    sendBytes(reply.array())
+                }
+                97 -> { // QueryBestSize
+                    bb.int // drawable
+                    val w = if (bb.remaining() >= 2) bb.short else 32
+                    val h = if (bb.remaining() >= 2) bb.short else 32
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.putShort(w).putShort(h)
+                    reply.put(ByteArray(20))
+                    sendBytes(reply.array())
+                }
                 98 -> { // QueryExtension
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
@@ -720,12 +799,24 @@ class EmbeddedX11Server(
                     reply.put(map).put(0)
                     sendBytes(reply.array())
                 }
+                118 -> { // SetModifierMapping
+                    val reply = ByteBuffer.allocate(32).order(order)
+                    reply.put(1).put(0).putShort(seq.toShort()).putInt(0)
+                    reply.put(ByteArray(24))
+                    sendBytes(reply.array())
+                }
                 119 -> { // GetModifierMapping
                     val reply = ByteBuffer.allocate(32 + 16).order(order)
                     reply.put(1).put(2).putShort(seq.toShort()).putInt(4)
                     reply.put(ByteArray(24))
                     reply.put(ByteArray(16))
                     sendBytes(reply.array())
+                }
+                else -> {
+                    // Registrar solo opcodes no manejados (excluyendo los silenciosos comunes como ChangeWindowAttributes/Bell/etc.)
+                    if (opcode !in setOf(2, 4, 19, 22, 27, 28, 33, 34, 41, 45, 46, 51, 56, 57, 58, 59, 61, 64, 65, 66, 67, 74, 75, 76, 78, 79, 80, 102, 104, 105, 107, 127)) {
+                        onLog("X11 unhandled op=$opcode len=${body.size / 4 + 1}")
+                    }
                 }
             }
         }
