@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.SurfaceHolder
 import com.hawkyss.uniplayerplus.core.GameItem
 import com.hawkyss.uniplayerplus.core.GameSettings
+import com.winlator.xenvironment.components.VirGLRendererComponent
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +35,7 @@ class GameSessionManager(context: Context) {
 
     private var activeProcess: Process? = null
     private var x11Server: EmbeddedX11Server? = null
+    private var virglServer: VirGLRendererComponent? = null
     private var attachedSurfaceHolder: SurfaceHolder? = null
     private val inputPipeFile: File
         get() = File(containerManager.tmpDir, "input.fifo")
@@ -135,7 +137,13 @@ class GameSessionManager(context: Context) {
             appendLog("Script generado: ${envScriptFile.absolutePath}")
 
             val effectiveRootfs = containerManager.resolveEffectiveRootfsDir()
-            val hasLibGl = runtimeManager.ensureBundledZinkGlInstalled(effectiveRootfs) { appendLog(it) }
+            val kgslDevice = File("/dev/kgsl-3d0")
+            val hasAdrenoGpu = kgslDevice.exists() && kgslDevice.canRead()
+            val useVirgl = !hasAdrenoGpu
+            val hasLibGl = runtimeManager.ensureBundledGlDriverInstalled(
+                rootfsDir = effectiveRootfs,
+                useVirgl = useVirgl
+            ) { appendLog(it) }
 
             val prootResult = containerManager.buildStandaloneProotCommandDetailed(
                 spec = spec,
@@ -147,7 +155,7 @@ class GameSessionManager(context: Context) {
             appendLog("Wine dir: ${prootResult.wineDir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.wineBin ?: "(no encontrado)"} | exec=${prootResult.wineExecutable}")
             appendLog("Box64 dir: ${prootResult.box64Dir?.absolutePath ?: "(no instalado)"} | bin: ${prootResult.box64Bin ?: "(no encontrado)"} | exec=${prootResult.box64Executable}")
             val hasLibc = File(effectiveRootfs, "usr/lib/libc.so.6").exists()
-            appendLog("Rootfs libc.so.6=$hasLibc | libGL.so.1.7.0=$hasLibGl")
+            appendLog("Rootfs libc.so.6=$hasLibc | libGL.so.1.7.0=$hasLibGl | driver=${if (useVirgl) "virgl-23.1.9" else "zink-22.2.5"}")
             appendLog("Comando PRoot completo (${prootCommand.size} args): ${prootCommand.joinToString(" ")}")
 
             val missingContainer = status.missingContainerComponents
@@ -176,12 +184,20 @@ class GameSessionManager(context: Context) {
             server.start()
             x11Server = server
 
-            val kgslDevice = File("/dev/kgsl-3d0")
-            val hasAdrenoGpu = kgslDevice.exists() && kgslDevice.canRead()
+            if (useVirgl) {
+                val virglSocket = File(containerManager.tmpDir, ".virgl_server")
+                val virgl = VirGLRendererComponent(
+                    socketFile = virglSocket,
+                    onLog = { line -> appendLog(line) }
+                )
+                virgl.start()
+                virglServer = virgl
+            }
+
             val glBackendLabel = if (hasAdrenoGpu) {
                 "zink + Turnip (Adreno /dev/kgsl-3d0)"
             } else {
-                "softpipe (kgsl exists=${kgslDevice.exists()}, canRead=${kgslDevice.canRead()})"
+                "VirGL GPU (OpenGL ES 3.x nativo via /tmp/.virgl_server)"
             }
             appendLog("Renderizador OpenGL: $glBackendLabel")
 
@@ -205,8 +221,8 @@ class GameSessionManager(context: Context) {
                     environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
                     environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
                 } else {
-                    environment()["GALLIUM_DRIVER"] = "softpipe"
-                    environment()["LIBGL_ALWAYS_SOFTWARE"] = "1"
+                    environment()["GALLIUM_DRIVER"] = "virpipe"
+                    environment()["VIRGL_SERVER_PATH"] = "/tmp/.virgl_server"
                     environment()["MESA_GL_VERSION_OVERRIDE"] = "4.3"
                     environment()["MESA_GLSL_VERSION_OVERRIDE"] = "430"
                 }
@@ -300,6 +316,8 @@ class GameSessionManager(context: Context) {
     }
 
     fun stopSession() {
+        virglServer?.stop()
+        virglServer = null
         x11Server?.stop()
         x11Server = null
         _firstFrameReady.value = false

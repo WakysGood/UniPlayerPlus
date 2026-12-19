@@ -1,0 +1,231 @@
+package com.winlator.xenvironment.components
+
+import android.net.LocalServerSocket
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
+import androidx.annotation.Keep
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Servidor VirGL nativo embebido sobre socket Unix (/tmp/.virgl_server) respaldado por
+ * libvirglrenderer.so (aceleración GPU OpenGL ES 3.x/EGL universal para Mali, Adreno, Exynos, Tensor).
+ *
+ * El nombre de paquete y clase coincide exactamente con los símbolos JNI exportados por libvirglrenderer.so.
+ */
+@Keep
+class VirGLRendererComponent(
+    private val socketFile: File,
+    private val onLog: (String) -> Unit = {}
+) {
+    private data class ActiveClient(
+        val fd: Int,
+        val pfd: ParcelFileDescriptor,
+        val clientPtr: Long
+    )
+
+    private val running = AtomicBoolean(false)
+    private val firstFlushLogged = AtomicBoolean(false)
+    private val pendingAccepts = ConcurrentLinkedQueue<ParcelFileDescriptor>()
+    private val deadFds = ConcurrentHashMap.newKeySet<Int>()
+
+    private var boundSocket: LocalSocket? = null
+    private var serverSocket: LocalServerSocket? = null
+    private var acceptThread: Thread? = null
+    private var workerThread: Thread? = null
+
+    private external fun handleNewConnection(fd: Int): Long
+    private external fun handleRequest(clientPtr: Long)
+    private external fun destroyClient(clientPtr: Long)
+    private external fun destroyRenderer(clientPtr: Long)
+    private external fun getCurrentEGLContextPtr(): Long
+
+    @Keep
+    fun killConnection(fd: Int) {
+        deadFds.add(fd)
+    }
+
+    @Keep
+    fun flushFrontbuffer(drawableId: Int, framebuffer: Int) {
+        if (firstFlushLogged.compareAndSet(false, true)) {
+            onLog("VirGL flushFrontbuffer drawable=0x${drawableId.toString(16)} fbo=$framebuffer")
+        }
+    }
+
+    fun start(): Boolean {
+        if (running.get()) return true
+        if (!nativeLoaded) {
+            onLog("WARN: No se pudo cargar libvirglrenderer.so ($nativeLoadError).")
+            return false
+        }
+
+        return try {
+            socketFile.parentFile?.mkdirs()
+            runCatching { Os.remove(socketFile.absolutePath) }
+            runCatching { socketFile.delete() }
+
+            val sock = LocalSocket(LocalSocket.SOCKET_STREAM)
+            sock.bind(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            runCatching { Os.chmod(socketFile.absolutePath, 438) } // 0666
+            val server = LocalServerSocket(sock.fileDescriptor)
+
+            boundSocket = sock
+            serverSocket = server
+            running.set(true)
+
+            workerThread = Thread({ runWorkerLoop() }, "UniPlayer-VirGL-EGL").apply {
+                isDaemon = true
+                start()
+            }
+            acceptThread = Thread({ runAcceptLoop(server) }, "UniPlayer-VirGL-Accept").apply {
+                isDaemon = true
+                start()
+            }
+
+            onLog("Servidor VirGL GPU (OpenGL ES nativo) escuchando en ${socketFile.name}.")
+            true
+        } catch (e: Throwable) {
+            onLog("WARN: No se pudo iniciar servidor VirGL GPU: ${e.javaClass.simpleName}: ${e.message}")
+            stop()
+            false
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+        runCatching { serverSocket?.close() }
+        runCatching { boundSocket?.close() }
+        serverSocket = null
+        boundSocket = null
+        acceptThread?.interrupt()
+        workerThread?.interrupt()
+        acceptThread = null
+        workerThread = null
+        while (true) {
+            val pfd = pendingAccepts.poll() ?: break
+            runCatching { pfd.close() }
+        }
+        runCatching { Os.remove(socketFile.absolutePath) }
+        runCatching { socketFile.delete() }
+    }
+
+    private fun runAcceptLoop(server: LocalServerSocket) {
+        while (running.get()) {
+            try {
+                val client = server.accept() ?: continue
+                val pfd = ParcelFileDescriptor.dup(client.fileDescriptor)
+                runCatching { client.close() }
+                pendingAccepts.add(pfd)
+                onLog("Cliente VirGL GPU conectado (fd=${pfd.fd}).")
+            } catch (e: Throwable) {
+                if (running.get()) {
+                    onLog("VirGL accept finalizado: ${e.message}")
+                }
+                break
+            }
+        }
+    }
+
+    private fun runWorkerLoop() {
+        val activeClients = LinkedHashMap<Int, ActiveClient>()
+        try {
+            while (running.get()) {
+                // 1) Registrar clientes nuevos en el hilo único de EGL/VirGL
+                while (true) {
+                    val pfd = pendingAccepts.poll() ?: break
+                    val fd = pfd.fd
+                    val ptr = try {
+                        handleNewConnection(fd)
+                    } catch (e: Throwable) {
+                        onLog("ERROR VirGL handleNewConnection(fd=$fd): ${e.message}")
+                        0L
+                    }
+                    if (ptr != 0L) {
+                        activeClients[fd] = ActiveClient(fd, pfd, ptr)
+                    } else {
+                        runCatching { pfd.close() }
+                    }
+                }
+
+                if (activeClients.isEmpty()) {
+                    try {
+                        Thread.sleep(10)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    continue
+                }
+
+                val snapshot = activeClients.values.toList()
+                val pollFds = Array(snapshot.size) { idx ->
+                    StructPollfd().apply {
+                        fd = snapshot[idx].pfd.fileDescriptor
+                        events = OsConstants.POLLIN.toShort()
+                    }
+                }
+
+                val ready = try {
+                    Os.poll(pollFds, 16)
+                } catch (_: Throwable) {
+                    0
+                }
+
+                if (ready > 0) {
+                    for (i in snapshot.indices) {
+                        val revents = pollFds[i].revents.toInt()
+                        if (revents == 0) continue
+                        val client = snapshot[i]
+                        if ((revents and OsConstants.POLLIN) != 0) {
+                            try {
+                                handleRequest(client.clientPtr)
+                            } catch (e: Throwable) {
+                                onLog("ERROR VirGL handleRequest(fd=${client.fd}): ${e.message}")
+                                deadFds.add(client.fd)
+                            }
+                        } else if ((revents and (OsConstants.POLLERR or OsConstants.POLLHUP or OsConstants.POLLNVAL)) != 0) {
+                            deadFds.add(client.fd)
+                        }
+                    }
+                }
+
+                if (deadFds.isNotEmpty()) {
+                    val toRemove = deadFds.toList()
+                    deadFds.clear()
+                    for (fd in toRemove) {
+                        val removed = activeClients.remove(fd) ?: continue
+                        runCatching { destroyClient(removed.clientPtr) }
+                        runCatching { removed.pfd.close() }
+                    }
+                }
+            }
+        } finally {
+            activeClients.values.forEach { client ->
+                runCatching { destroyClient(client.clientPtr) }
+                runCatching { client.pfd.close() }
+            }
+            activeClients.clear()
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var nativeLoadError: String? = null
+
+        private val nativeLoaded: Boolean by lazy {
+            try {
+                System.loadLibrary("winlator")
+                System.loadLibrary("virglrenderer")
+                true
+            } catch (e: Throwable) {
+                nativeLoadError = "${e.javaClass.simpleName}: ${e.message}"
+                false
+            }
+        }
+    }
+}
