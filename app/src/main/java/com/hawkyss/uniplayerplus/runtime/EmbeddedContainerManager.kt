@@ -134,10 +134,15 @@ class EmbeddedContainerManager(private val context: Context) {
             missingContainer.add("rootfs (filesDir/container/rootfs vacío o incompleto)")
         }
 
+        val hasBuiltinWine = File(effectiveRootfs, "opt/wine/bin/wine").exists() ||
+            File(effectiveRootfs, "opt/wine/bin/wine64").exists()
         val installedTypes = runtimeManager.listRuntimes()
             .filter { it.installed }
             .map { it.type }
-            .toSet()
+            .toMutableSet()
+        if (hasBuiltinWine) {
+            installedTypes.add(RuntimeType.WINE)
+        }
         val missingRuntimes = RuntimeType.entries.filter { it !in installedTypes }
 
         return ContainerStatus(
@@ -196,10 +201,18 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("$gameFolder:/mnt/game")
         }
 
-        val rawWineDir = runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() }
+        val rawWineDir = (spec.selectedRuntimes[RuntimeType.WINE]
+            ?: runtimes.firstOrNull { it.type == RuntimeType.WINE && it.installed && !it.extractedPath.isNullOrBlank() })
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
         val wineDir = resolveNestedWineDir(rawWineDir)
-        val box64Dir = runtimes.firstOrNull { it.type == RuntimeType.BOX64 && it.installed && !it.extractedPath.isNullOrBlank() }
+        val box64Dir = (spec.selectedRuntimes[RuntimeType.BOX64]
+            ?: runtimes.firstOrNull { it.type == RuntimeType.BOX64 && it.installed && !it.extractedPath.isNullOrBlank() })
+            ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
+        val dxvkDir = (spec.selectedRuntimes[RuntimeType.DXVK]
+            ?: runtimes.firstOrNull { it.type == RuntimeType.DXVK && it.installed && !it.extractedPath.isNullOrBlank() })
+            ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
+        val driverDir = (spec.selectedRuntimes[RuntimeType.TURNIP]
+            ?: runtimes.firstOrNull { it.type == RuntimeType.TURNIP && it.installed && !it.extractedPath.isNullOrBlank() })
             ?.extractedPath?.let { File(it) }?.takeIf { it.isDirectory }
 
         val rootfsPrefix = effectiveRootfs.absolutePath + File.separator
@@ -212,6 +225,14 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("-b")
             args.add("${box64Dir.absolutePath}:/opt/box64")
         }
+        if (dxvkDir != null && !dxvkDir.absolutePath.startsWith(rootfsPrefix)) {
+            args.add("-b")
+            args.add("${dxvkDir.absolutePath}:/opt/dxvk")
+        }
+        if (driverDir != null && !driverDir.absolutePath.startsWith(rootfsPrefix)) {
+            args.add("-b")
+            args.add("${driverDir.absolutePath}:/opt/driver")
+        }
 
         val wineBin = findBinaryInside(wineDir, listOf("bin/wine", "bin/wine64", "usr/bin/wine", "wine", "wine64"), "/opt/wine")
             ?: findBinaryInside(effectiveRootfs, listOf("opt/wine/bin/wine", "opt/wine/bin/wine64", "usr/bin/wine", "bin/wine"), "")
@@ -223,7 +244,12 @@ class EmbeddedContainerManager(private val context: Context) {
         ensureExecutable(File(effectiveRootfs, "usr/lib/ld-linux-aarch64.so.1"))
         ensureExecutable(File(effectiveRootfs, "lib/ld-linux-aarch64.so.1"))
         ensureExecutablesInDir(File(effectiveRootfs, "opt/wine/bin"))
-        wineDir?.let { ensureExecutablesInDir(File(it, "bin")) }
+        ensureExecutablesInDir(File(effectiveRootfs, "opt/wine/lib/wine/x86_64-unix"))
+        wineDir?.let {
+            ensureExecutablesInDir(File(it, "bin"))
+            ensureExecutablesInDir(File(it, "lib/wine/x86_64-unix"))
+            ensureExecutablesInDir(File(it, "lib64/wine/x86_64-unix"))
+        }
         box64Dir?.let { ensureExecutablesInDir(File(it, "usr/local/bin")) }
         box64Dir?.let { ensureExecutablesInDir(File(it, "usr/bin")) }
         box64Dir?.let { ensureExecutablesInDir(File(it, "bin")) }

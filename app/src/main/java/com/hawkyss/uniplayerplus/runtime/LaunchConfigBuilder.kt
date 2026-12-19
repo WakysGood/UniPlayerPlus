@@ -16,7 +16,8 @@ data class LaunchSpec(
     val environmentVariables: Map<String, String>,
     val missingRuntimes: List<RuntimeType>,
     val warnings: List<String>,
-    val detection: UnityDetectionResult
+    val detection: UnityDetectionResult,
+    val selectedRuntimes: Map<RuntimeType, RuntimePackage> = emptyMap()
 )
 
 class LaunchConfigBuilder(private val filesDir: File) {
@@ -39,7 +40,9 @@ class LaunchConfigBuilder(private val filesDir: File) {
             }
         }
 
-        val installedTypes = runtimes.filter { it.installed }.map { it.type }.toSet()
+        val installedRuntimes = runtimes.filter { it.installed }
+        val selectedRuntimes = selectBestRuntimes(installedRuntimes, settings, detection)
+        val installedTypes = installedRuntimes.map { it.type }.toSet()
         val missingRuntimes = RuntimeType.entries.filter { it !in installedTypes }
 
         val warnings = mutableListOf<String>()
@@ -148,8 +151,99 @@ class LaunchConfigBuilder(private val filesDir: File) {
             environmentVariables = env,
             missingRuntimes = missingRuntimes,
             warnings = warnings,
-            detection = detection
+            detection = detection,
+            selectedRuntimes = selectedRuntimes
         )
+    }
+
+    /**
+     * Cuando hay múltiples runtimes instalados del mismo tipo, elige automáticamente el más adecuado
+     * según la configuración del juego, arquitectura (x86_64/x86) y backend Unity (IL2CPP/Mono).
+     */
+    fun selectBestRuntimes(
+        installed: List<RuntimePackage>,
+        settings: GameSettings,
+        detection: UnityDetectionResult
+    ): Map<RuntimeType, RuntimePackage> {
+        val result = linkedMapOf<RuntimeType, RuntimePackage>()
+
+        // 1) Wine: coincidencia con ajuste o WoW64 / versión más reciente
+        val wines = installed.filter { it.type == RuntimeType.WINE }
+        if (wines.isNotEmpty()) {
+            val preferred = wines.firstOrNull {
+                it.name.contains(settings.wineVersion, ignoreCase = true) ||
+                    settings.wineVersion.contains(it.version, ignoreCase = true)
+            } ?: wines.maxByOrNull { pkg ->
+                var score = versionScore(pkg.version)
+                if (pkg.name.contains("wow64", ignoreCase = true)) score += 100_000
+                if (pkg.name.contains("proton", ignoreCase = true)) score += 50_000
+                score
+            }
+            if (preferred != null) result[RuntimeType.WINE] = preferred
+        }
+
+        // 2) Box64: preferir incluido o versión más reciente
+        val box64s = installed.filter { it.type == RuntimeType.BOX64 }
+        if (box64s.isNotEmpty()) {
+            val preferred = box64s.maxByOrNull { pkg ->
+                var score = versionScore(pkg.version)
+                if (!pkg.bundledAssetPath.isNullOrBlank()) score += 100_000
+                score
+            }
+            if (preferred != null) result[RuntimeType.BOX64] = preferred
+        }
+
+        // 3) DXVK / DXWrapper: según ajuste, arquitectura x86_64/IL2CPP (DXVK 2.x) o 32-bit/Mono (DXVK 1.10.x)
+        val dxvks = installed.filter { it.type == RuntimeType.DXVK }
+        if (dxvks.isNotEmpty()) {
+            val preferred = dxvks.firstOrNull {
+                it.name.contains(settings.dxvkVersion, ignoreCase = true) ||
+                    settings.dxvkVersion.contains(it.version, ignoreCase = true)
+            } ?: dxvks.maxByOrNull { pkg ->
+                val lower = pkg.name.lowercase()
+                var score = versionScore(pkg.version)
+                val is64OrIl2cpp = detection.architecture == "x86_64" || detection.backend == UnityBackend.IL2CPP
+                if (lower.contains("dxvk-2.") || lower.contains("dxvk 2.")) {
+                    score += if (is64OrIl2cpp) 200_000 else 50_000
+                } else if (lower.contains("dxvk-1.10")) {
+                    score += if (!is64OrIl2cpp) 200_000 else 80_000
+                } else if (lower.contains("vkd3d") || lower.contains("d7vk") || lower.contains("d8vk") || lower.contains("ddraw")) {
+                    score -= 100_000 // wrappers especializados solo si se eligen explícitamente
+                }
+                score
+            }
+            if (preferred != null) result[RuntimeType.DXVK] = preferred
+        }
+
+        // 4) Driver gráfico: según ajuste o prioridad Turnip -> Vortek -> Zink -> VirGL
+        val drivers = installed.filter { it.type == RuntimeType.TURNIP }
+        if (drivers.isNotEmpty()) {
+            val keyword = settings.graphicsDriver.substringBefore(" ").trim()
+            val preferred = drivers.firstOrNull {
+                keyword.isNotBlank() && it.name.contains(keyword, ignoreCase = true)
+            } ?: drivers.maxByOrNull { pkg ->
+                val lower = pkg.name.lowercase()
+                var score = versionScore(pkg.version)
+                when {
+                    lower.contains("turnip") -> score += 400_000
+                    lower.contains("vortek") -> score += 300_000
+                    lower.contains("zink") -> score += 200_000
+                    lower.contains("virgl") -> score += 100_000
+                }
+                score
+            }
+            if (preferred != null) result[RuntimeType.TURNIP] = preferred
+        }
+
+        return result
+    }
+
+    private fun versionScore(version: String): Int {
+        val parts = Regex("""\d+""").findAll(version).mapNotNull { it.value.toIntOrNull() }.take(3).toList()
+        val major = parts.getOrElse(0) { 0 }
+        val minor = parts.getOrElse(1) { 0 }
+        val patch = parts.getOrElse(2) { 0 }
+        return major * 10_000 + minor * 100 + patch
     }
 
     fun formatEnvScript(spec: LaunchSpec): String = buildString {

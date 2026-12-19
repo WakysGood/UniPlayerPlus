@@ -36,30 +36,41 @@ class GameSessionManager(context: Context) {
         get() = File(containerManager.tmpDir, "input.fifo")
 
     suspend fun ensureBundledContainerIfNeeded(): Result<Float>? {
+        var rootfsResult: Result<Float>? = null
         if (runtimeManager.isRootfsInstalled()) {
             if (!runtimeManager.isValidRootfsStructure()) {
                 appendLog("WARN: rootfs existente vacío o corrupto. Re-extrae el contenedor base en Runtimes.")
                 appendLog("DIAG: ${containerManager.describeMissingShellDiagnostics()}")
             }
-            return null
-        }
-        if (!containerManager.hasBundledBaseContainer()) {
-            return null
-        }
-        _state.value = SessionState.PREPARING
-        appendLog("Primer inicio detectado: extrayendo contenedor base incluido...")
-        val result = containerManager.ensureBundledContainerInstalled { status ->
-            appendLog(status)
-        }
-        result.fold(
-            onSuccess = { sizeMb ->
-                appendLog("Contenedor base extraído (${String.format(Locale.US, "%.1f MB", sizeMb)}).")
-            },
-            onFailure = { err ->
-                appendLog("ERROR al extraer contenedor base: ${err.message ?: "error desconocido"}")
+        } else if (containerManager.hasBundledBaseContainer()) {
+            _state.value = SessionState.PREPARING
+            appendLog("Primer inicio detectado: extrayendo contenedor base incluido...")
+            rootfsResult = containerManager.ensureBundledContainerInstalled { status ->
+                appendLog(status)
             }
+            rootfsResult.fold(
+                onSuccess = { sizeMb ->
+                    appendLog("Contenedor base extraído (${String.format(Locale.US, "%.1f MB", sizeMb)}).")
+                },
+                onFailure = { err ->
+                    appendLog("ERROR al extraer contenedor base: ${err.message ?: "error desconocido"}")
+                }
+            )
+        }
+
+        // Auto-instalar runtimes incluidos recomendados (Box64, DXVK 2.4.1, Turnip) si falta alguno
+        val allRuntimes = runtimeManager.listRuntimes()
+        val installedTypes = allRuntimes.filter { it.installed }.map { it.type }.toSet()
+        val autoCandidates = listOfNotNull(
+            allRuntimes.firstOrNull { it.type == RuntimeType.BOX64 && !it.bundledAssetPath.isNullOrBlank() && RuntimeType.BOX64 !in installedTypes },
+            allRuntimes.firstOrNull { it.type == RuntimeType.DXVK && it.name.contains("2.4.1", ignoreCase = true) && !it.bundledAssetPath.isNullOrBlank() && RuntimeType.DXVK !in installedTypes },
+            allRuntimes.firstOrNull { it.type == RuntimeType.TURNIP && it.name.contains("turnip", ignoreCase = true) && !it.bundledAssetPath.isNullOrBlank() && RuntimeType.TURNIP !in installedTypes }
         )
-        return result
+        for (pkg in autoCandidates) {
+            appendLog("Auto-instalando runtime incluido: ${pkg.name}...")
+            runtimeManager.installBundledRuntime(pkg) { status -> appendLog(status) }
+        }
+        return rootfsResult
     }
 
     private val _state = MutableStateFlow(SessionState.IDLE)
@@ -84,7 +95,9 @@ class GameSessionManager(context: Context) {
             val runtimes = runtimeManager.listRuntimes()
             val spec = configBuilder.build(game, settings, runtimes)
             val status = containerManager.checkEnvironment()
-            _launchSpec.value = spec
+            val effectiveMissing = status.missingRuntimes
+            val adjustedSpec = spec.copy(missingRuntimes = effectiveMissing)
+            _launchSpec.value = adjustedSpec
             _containerStatus.value = status
 
             appendLog(
@@ -92,6 +105,12 @@ class GameSessionManager(context: Context) {
                     "Backend=${spec.detection.backend.label}, Arch=${spec.detection.architecture}"
             )
             appendLog("Ejecutable: ${spec.detection.executableName}")
+            val autoSummary = RuntimeType.entries.joinToString(", ") { type ->
+                val picked = spec.selectedRuntimes[type]?.name
+                    ?: if (type == RuntimeType.WINE && status.hasRootfs) "Wine integrado (rootfs)" else "ninguno"
+                "${type.displayName}=$picked"
+            }
+            appendLog("Selección automática: $autoSummary")
 
             val prefixDir = File(spec.prefixPath).apply { mkdirs() }
             val envScriptFile = File(prefixDir, "launch_env.sh")
@@ -128,9 +147,12 @@ class GameSessionManager(context: Context) {
                 redirectErrorStream(true)
                 environment().putAll(spec.environmentVariables)
                 environment()["WINEPREFIX"] = "/mnt/prefix"
-                environment()["WINELOADER"] = "/opt/wine/bin/wine"
+                environment()["WINESERVER"] = "/opt/wine/bin/wineserver"
+                environment()["WINEDLLPATH"] = "/opt/wine/lib/wine:/opt/wine/lib64/wine"
                 environment()["BOX64_PATH"] = "/opt/wine/bin"
-                environment()["BOX64_LD_LIBRARY_PATH"] = "/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:/opt/wine/lib:/opt/wine/lib64"
+                environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
+                environment()["DISPLAY"] = ":0"
+                environment()["XDG_RUNTIME_DIR"] = "/tmp"
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
                 val loader64 = File(containerManager.nativeLibDir, "libproot-loader.so")
