@@ -177,6 +177,17 @@ class EmbeddedX11Server(
         clients.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
+        runCatching { acceptExecutor.shutdownNow() }
+        runCatching { clientExecutor.shutdownNow() }
+        pixmaps.values.forEach { runCatching { if (!it.isRecycled) it.recycle() } }
+        pixmaps.clear()
+        windows.clear()
+        gcs.clear()
+        synchronized(fbLock) {
+            if (!framebuffer.isRecycled) {
+                framebuffer.recycle()
+            }
+        }
     }
 
     fun sendPointerMove(normX: Float, normY: Float) {
@@ -219,6 +230,7 @@ class EmbeddedX11Server(
     }
 
     private fun renderFramebufferToSurface() {
+        if (!running.get()) return
         val holder = surfaceHolder ?: return
         val surface = holder.surface ?: return
         if (!surface.isValid) return
@@ -227,8 +239,10 @@ class EmbeddedX11Server(
             canvas = holder.lockCanvas()
             if (canvas != null) {
                 synchronized(fbLock) {
-                    val dst = Rect(0, 0, canvas.width, canvas.height)
-                    canvas.drawBitmap(framebuffer, null, dst, null)
+                    if (!framebuffer.isRecycled) {
+                        val dst = Rect(0, 0, canvas.width, canvas.height)
+                        canvas.drawBitmap(framebuffer, null, dst, null)
+                    }
                 }
             }
         } catch (_: Exception) {
@@ -237,6 +251,39 @@ class EmbeddedX11Server(
                 runCatching { holder.unlockCanvasAndPost(canvas) }
             }
         }
+    }
+
+    fun getWindowSize(drawableId: Int): Pair<Int, Int>? {
+        val win = windows[drawableId] ?: return null
+        return if (win.width > 0 && win.height > 0) win.width to win.height else null
+    }
+
+    fun presentVirglFrame(drawableId: Int, rgba: java.nio.ByteBuffer, w: Int, h: Int) {
+        if (!running.get() || w <= 0 || h <= 0) return
+        val needed = w * h * 4
+        if (rgba.remaining() < needed) return
+        val win = windows[drawableId]
+        val (wx, wy) = resolveWindowOrigin(win)
+        val pixels = IntArray(w * h)
+        // OpenGL origin is bottom-left; Android Canvas/Bitmap origin is top-left.
+        val dup = rgba.duplicate()
+        for (y in 0 until h) {
+            val srcRow = (h - 1 - y) * w * 4
+            val dstRow = y * w
+            for (x in 0 until w) {
+                val p = srcRow + x * 4
+                val r = dup.get(p).toInt() and 0xFF
+                val g = dup.get(p + 1).toInt() and 0xFF
+                val b = dup.get(p + 2).toInt() and 0xFF
+                pixels[dstRow + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        synchronized(fbLock) {
+            if (framebuffer.isRecycled) return
+            @Suppress("DEPRECATION")
+            fbCanvas.drawBitmap(pixels, 0, w, wx.toFloat(), wy.toFloat(), w, h, true, null)
+        }
+        notifyFrameRendered(immediate = true)
     }
 
     private fun resolveWindowOrigin(win: XWindow?): Pair<Int, Int> {
@@ -505,6 +552,9 @@ class EmbeddedX11Server(
                             c.sendConfigureNotifyEvent(win)
                         }
                         c.sendExposeEvent(wid, win?.width ?: screenWidth, win?.height ?: screenHeight)
+                        if (win != null && win.width >= 64 && win.height >= 64) {
+                            c.sendFocusEvent(opcode = 9, wid = wid)
+                        }
                     }
                 }
                 10 -> { // UnmapWindow
@@ -751,7 +801,9 @@ class EmbeddedX11Server(
                 43 -> { // GetInputFocus
                     val reply = ByteBuffer.allocate(32).order(order)
                     reply.put(1).put(1).putShort(seq.toShort()).putInt(0)
-                    reply.putInt(inputFocusWindow)
+                    // Devolver rootWindowId evita que X11DRV_ClipCursor entre en bucle de
+                    // WM_WINE_CLIPCURSOR (0x80001ff0) + GetInputFocus cuando winContext coincide.
+                    reply.putInt(rootWindowId)
                     reply.put(ByteArray(20))
                     sendBytes(reply.array())
                 }
@@ -866,7 +918,7 @@ class EmbeddedX11Server(
                     val depth = bb.get().toInt() and 0xFF
                     bb.short
                     val needed = w * h * 4
-                    if (w > 0 && h > 0 && bb.remaining() >= needed) {
+                    if (dataByte == 2 && (depth == 24 || depth == 32) && w > 0 && h > 0 && bb.remaining() >= needed) {
                         val baseOffset = bb.position()
                         val pixels = IntArray(w * h)
                         var idx = baseOffset
@@ -892,14 +944,14 @@ class EmbeddedX11Server(
                             if (firstPutImageLogged.compareAndSet(false, true)) {
                                 onLog("X11 primer PutImage recibido (${w}x${h} en $ox,$oy) -> mostrando video.")
                             }
-                            if (w >= 64 && h >= 64) {
+                            if ((w >= 64 && h >= 64) || (w >= 256 && h >= 16)) {
                                 notifyFrameRendered()
                             } else {
                                 frameDirty.set(true)
                             }
                         }
-                    } else if (w >= 64 && h >= 64 && firstPutImageLogged.compareAndSet(false, true)) {
-                        onLog("WARN X11 PutImage omitido (${w}x${h} fmt=$dataByte depth=$depth pad=$leftPad bytes=${bb.remaining()} < $needed)")
+                    } else if (firstPutImageLogged.compareAndSet(false, true)) {
+                        onLog("WARN X11 PutImage omitido (${w}x${h} fmt=$dataByte depth=$depth pad=$leftPad bytes=${bb.remaining()} < $needed drawable=0x${drawable.toString(16)})")
                     }
                 }
                 73 -> { // GetImage
@@ -1109,7 +1161,7 @@ class EmbeddedX11Server(
                 }
                 else -> {
                     // Registrar solo opcodes no manejados (excluyendo los silenciosos comunes como ChangeWindowAttributes/Bell/etc.)
-                    if (opcode !in setOf(2, 4, 19, 22, 27, 28, 33, 34, 41, 45, 46, 51, 56, 57, 58, 59, 61, 64, 65, 66, 67, 74, 75, 76, 78, 79, 80, 102, 104, 105, 107, 127)) {
+                    if (opcode !in setOf(4, 22, 27, 28, 33, 34, 41, 45, 46, 51, 57, 58, 59, 64, 65, 66, 67, 74, 75, 76, 78, 79, 80, 102, 104, 105, 107, 127)) {
                         onLog("X11 unhandled op=$opcode len=${body.size / 4 + 1}")
                     }
                 }

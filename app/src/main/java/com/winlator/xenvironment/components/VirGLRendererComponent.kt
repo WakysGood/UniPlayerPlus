@@ -3,12 +3,15 @@ package com.winlator.xenvironment.components
 import android.net.LocalServerSocket
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.opengl.GLES30
 import android.os.ParcelFileDescriptor
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import androidx.annotation.Keep
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,7 +25,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Keep
 class VirGLRendererComponent(
     private val socketFile: File,
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    private val resolveWindowSize: (Int) -> Pair<Int, Int>? = { null },
+    private val onFlushFrame: (Int, ByteBuffer, Int, Int) -> Unit = { _, _, _, _ -> }
 ) {
     private data class ActiveClient(
         val fd: Int,
@@ -32,12 +37,16 @@ class VirGLRendererComponent(
 
     private val running = AtomicBoolean(false)
     private val firstFlushLogged = AtomicBoolean(false)
+    private val flushCount = java.util.concurrent.atomic.AtomicLong(0)
     private val totalRequests = java.util.concurrent.atomic.AtomicLong(0)
     private val inHandleRequest = AtomicBoolean(false)
     private val handleRequestStartMs = java.util.concurrent.atomic.AtomicLong(0)
     private val activeClientCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val pendingAccepts = ConcurrentLinkedQueue<ParcelFileDescriptor>()
     private val deadFds = ConcurrentHashMap.newKeySet<Int>()
+    private var readbackBuffer: ByteBuffer? = null
+    private val prevFboArr = IntArray(1)
+    private val prevAlignArr = IntArray(1)
 
     private var boundSocket: LocalSocket? = null
     private var serverSocket: LocalServerSocket? = null
@@ -54,7 +63,7 @@ class VirGLRendererComponent(
         val stuckMs = if (inHandleRequest.get()) {
             (System.currentTimeMillis() - handleRequestStartMs.get()).coerceAtLeast(0L)
         } else 0L
-        return "clients=${activeClientCount.get()} reqs=${totalRequests.get()} inCall=${inHandleRequest.get()}(${stuckMs}ms)"
+        return "clients=${activeClientCount.get()} reqs=${totalRequests.get()} flushes=${flushCount.get()} inCall=${inHandleRequest.get()}(${stuckMs}ms)"
     }
 
     @Keep
@@ -64,8 +73,53 @@ class VirGLRendererComponent(
 
     @Keep
     fun flushFrontbuffer(drawableId: Int, framebuffer: Int) {
-        if (firstFlushLogged.compareAndSet(false, true)) {
-            onLog("VirGL flushFrontbuffer drawable=0x${drawableId.toString(16)} fbo=$framebuffer")
+        val isFirst = firstFlushLogged.compareAndSet(false, true)
+        if (framebuffer <= 0) {
+            if (isFirst) {
+                onLog("VirGL flushFrontbuffer drawable=0x${drawableId.toString(16)} fbo=$framebuffer (ignorado: fbo<=0)")
+            }
+            return
+        }
+        try {
+            val (w, h) = resolveWindowSize(drawableId) ?: (1280 to 720)
+            if (w <= 0 || h <= 0 || w > 4096 || h > 4096) return
+
+            val needed = w * h * 4
+            var buf = readbackBuffer
+            if (buf == null || buf.capacity() < needed) {
+                buf = ByteBuffer.allocateDirect(needed).order(ByteOrder.nativeOrder())
+                readbackBuffer = buf
+            }
+            buf.clear()
+
+            GLES30.glGetIntegerv(GLES30.GL_READ_FRAMEBUFFER_BINDING, prevFboArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_PACK_ALIGNMENT, prevAlignArr, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
+            val fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_READ_FRAMEBUFFER)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+            GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            val glErr = GLES30.glGetError()
+            GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, prevAlignArr[0].coerceAtLeast(1))
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, prevFboArr[0])
+
+            flushCount.incrementAndGet()
+            if (isFirst) {
+                val mid = ((h / 2) * w + (w / 2)) * 4
+                val r = buf.get(mid).toInt() and 0xFF
+                val g = buf.get(mid + 1).toInt() and 0xFF
+                val b = buf.get(mid + 2).toInt() and 0xFF
+                val a = buf.get(mid + 3).toInt() and 0xFF
+                onLog("VirGL flushFrontbuffer drawable=0x${drawableId.toString(16)} fbo=$framebuffer ${w}x${h} status=0x${fboStatus.toString(16)} err=0x${glErr.toString(16)} center=($r,$g,$b,$a)")
+            }
+            if (fboStatus == GLES30.GL_FRAMEBUFFER_COMPLETE && glErr == GLES30.GL_NO_ERROR) {
+                buf.position(0)
+                buf.limit(needed)
+                onFlushFrame(drawableId, buf, w, h)
+            }
+        } catch (e: Throwable) {
+            if (isFirst) {
+                onLog("ERROR VirGL flushFrontbuffer: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 
@@ -116,6 +170,8 @@ class VirGLRendererComponent(
         boundSocket = null
         acceptThread?.interrupt()
         workerThread?.interrupt()
+        runCatching { workerThread?.join(500L) }
+        runCatching { acceptThread?.join(200L) }
         acceptThread = null
         workerThread = null
         while (true) {

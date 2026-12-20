@@ -43,12 +43,14 @@ class GameSessionManager(context: Context) {
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val inputExecutor = Executors.newSingleThreadExecutor()
 
+    private val sessionLock = Any()
     private var activeProcess: Process? = null
     private var x11Server: EmbeddedX11Server? = null
     private var virglServer: VirGLRendererComponent? = null
     private var pulseAudioServer: EmbeddedPulseAudioServer? = null
     private val debugBridge = LocalDebugBridge(sessionManager = this)
     private var attachedSurfaceHolder: SurfaceHolder? = null
+    @Volatile private var released = false
 
     init {
         debugBridge.start()
@@ -103,6 +105,8 @@ class GameSessionManager(context: Context) {
     private val _state = MutableStateFlow(SessionState.IDLE)
     val state: StateFlow<SessionState> = _state.asStateFlow()
 
+    private val logsLock = Any()
+    private val logsBuffer = ArrayDeque<String>(1000)
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
@@ -117,11 +121,13 @@ class GameSessionManager(context: Context) {
         x11Server?.attachSurfaceHolder(holder)
     }
 
-    fun prepareSession(game: GameItem, settings: GameSettings) {
+    fun prepareSession(game: GameItem, settings: GameSettings): Unit = synchronized(sessionLock) {
+        if (released) return
         glCoreRetryScheduled = false
         stopSession()
         _firstFrameReady.value = false
         _logs.value = emptyList()
+        synchronized(logsLock) { logsBuffer.clear() }
         _state.value = SessionState.PREPARING
         appendLog("Preparando sesión autónoma para \"${game.title}\"...")
 
@@ -214,14 +220,33 @@ class GameSessionManager(context: Context) {
                 val virglSocket = File(containerManager.tmpDir, ".virgl_server")
                 val virgl = VirGLRendererComponent(
                     socketFile = virglSocket,
-                    onLog = { line -> appendLog(line) }
+                    onLog = { line -> appendLog(line) },
+                    resolveWindowSize = { drawableId -> server.getWindowSize(drawableId) },
+                    onFlushFrame = { drawableId, rgba, w, h ->
+                        server.presentVirglFrame(drawableId, rgba, w, h)
+                    }
                 )
                 virgl.start()
                 virglServer = virgl
             }
 
             // Iniciar servidor PulseAudio embebido (AAudio nativo via /tmp/.pulse_socket)
-            val pulseDir = runtimeManager.ensurePulseAudioModulesInstalled { appendLog(it) }
+            val disableAudio = File(containerManager.tmpDir, ".uni_no_audio").exists()
+            val pulseDir = if (disableAudio) null else runtimeManager.ensurePulseAudioModulesInstalled { appendLog(it) }
+            if (disableAudio) {
+                appendLog("DIAG: Audio desactivado por .uni_no_audio")
+                val userReg = File(prefixDir, "user.reg")
+                if (userReg.isFile) {
+                    runCatching {
+                        val content = userReg.readText()
+                        val updated = content.replace(
+                            Regex("""(?im)^"Audio"="[^"]*"\r?$"""),
+                            "\"Audio\"=\"\""
+                        )
+                        if (updated != content) userReg.writeText(updated)
+                    }
+                }
+            }
             if (pulseDir != null) {
                 val pulse = EmbeddedPulseAudioServer(
                     nativeLibDir = containerManager.nativeLibDir,
@@ -251,10 +276,21 @@ class GameSessionManager(context: Context) {
                 environment()["BOX64_LD_LIBRARY_PATH"] = "/opt/wine/lib:/opt/wine/lib64:/opt/wine/lib/wine/x86_64-unix:/usr/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu"
                 environment()["DISPLAY"] = server.displayString
                 environment()["XDG_RUNTIME_DIR"] = "/tmp"
-                environment()["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
-                environment()["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
-                environment()["PULSE_LATENCY_MSEC"] = "150"
+                if (!disableAudio) {
+                    environment()["PULSE_SERVER"] = EmbeddedPulseAudioServer.CONTAINER_SOCKET_URI
+                    environment()["PULSE_CLIENTCONFIG"] = EmbeddedPulseAudioServer.CONTAINER_CLIENT_CONF
+                    environment()["PULSE_LATENCY_MSEC"] = "150"
+                } else {
+                    environment().remove("PULSE_SERVER")
+                    environment().remove("PULSE_CLIENTCONFIG")
+                    environment().remove("PULSE_LATENCY_MSEC")
+                }
                 environment()["XLIB_NO_SHM"] = "1"
+                // El libc.so.6 de Winlator llama strncpy(sun_path, getenv("ANDROID_SYSVSHM_SERVER"), 107)
+                // dentro de shmget() con el mutex global bloqueado. Si la variable es null, hace SIGSEGV
+                // en strnlen(NULL), SEH hace siglongjmp sin desbloquear el mutex y deadlockea Unity.
+                // Apuntar a un socket inexistente hace que shmget() falle limpio y winex11 use XPutImage.
+                environment()["ANDROID_SYSVSHM_SERVER"] = "/tmp/.sysvshm_disabled"
                 environment()["WINE_D3D_CONFIG"] = "renderer=gl;csmt=0"
                 environment()["WINEESYNC"] = "0"
                 environment()["WINEFSYNC"] = "0"
@@ -268,12 +304,15 @@ class GameSessionManager(context: Context) {
                 } else {
                     environment()["GALLIUM_DRIVER"] = "virpipe"
                     environment()["VIRGL_SERVER_PATH"] = "/tmp/.virgl_server"
-                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.5"
-                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "450"
+                    // VirGL 23.1.9 sobre GLES Mali no soporta GL 4.3/4.4 (GL_PRIMITIVE_RESTART_FIXED_INDEX
+                    // ni GL_ARB_buffer_storage -> glMapBufferRange falla con GL_INVALID_VALUE).
+                    // GL 4.1 ofrece Direct3D 11.0 [level 10.1] sin esos errores.
+                    environment()["MESA_GL_VERSION_OVERRIDE"] = "4.1"
+                    environment()["MESA_GLSL_VERSION_OVERRIDE"] = "410"
                     // Los drivers GLES de Android (Mali, PowerVR, Xclipse...) no suelen exponer
                     // EXT_polygon_offset_clamp; sin ella WineD3D limita el adaptador a feature level 9_3
                     // y d3d11 falla ("None of the requested D3D feature levels is supported").
-                    environment()["MESA_EXTENSION_OVERRIDE"] = D3D10_REQUIRED_GL_EXTENSIONS
+                    environment()["MESA_EXTENSION_OVERRIDE"] = "$D3D10_REQUIRED_GL_EXTENSIONS -GL_ARB_buffer_storage"
                 }
                 environment()["LD_LIBRARY_PATH"] = containerManager.nativeLibDir.absolutePath
                 environment()["PROOT_TMP_DIR"] = containerManager.tmpDir.absolutePath
@@ -291,6 +330,23 @@ class GameSessionManager(context: Context) {
                 environment()["TMPDIR"] = "/tmp"
                 environment()["LANG"] = "en_US.UTF-8"
                 environment()["TERM"] = "xterm-256color"
+            }
+
+            val extraEnvFile = File(containerManager.tmpDir, ".uni_env_override")
+            if (extraEnvFile.isFile) {
+                runCatching {
+                    extraEnvFile.readLines().forEach { raw ->
+                        val line = raw.trim()
+                        if (line.isBlank() || line.startsWith("#")) return@forEach
+                        val idx = line.indexOf('=')
+                        if (idx > 0) {
+                            val k = line.substring(0, idx).trim()
+                            val v = line.substring(idx + 1).trim()
+                            processBuilder.environment()[k] = v
+                            appendLog("DIAG ENV: $k=$v")
+                        }
+                    }
+                }
             }
 
             val proc = processBuilder.start()
@@ -419,7 +475,7 @@ class GameSessionManager(context: Context) {
         }
     }
 
-    fun stopSession() {
+    fun stopSession() = synchronized(sessionLock) {
         pulseAudioServer?.stop()
         pulseAudioServer = null
         virglServer?.stop()
@@ -438,10 +494,18 @@ class GameSessionManager(context: Context) {
             }
             activeProcess = null
         }
+        killOrphanedWineProcesses()
         if (_state.value != SessionState.IDLE && _state.value != SessionState.STOPPED) {
             _state.value = SessionState.STOPPED
             appendLog("Sesión detenida.")
         }
+    }
+
+    fun release() {
+        released = true
+        stopSession()
+        debugBridge.stop()
+        runCatching { inputExecutor.shutdownNow() }
     }
 
     fun buildDebugStatusJson(): org.json.JSONObject {
@@ -505,8 +569,45 @@ class GameSessionManager(context: Context) {
         results
     }.getOrDefault(emptyList())
 
+    private fun killOrphanedWineProcesses() {
+        runCatching {
+            val myPid = android.os.Process.myPid()
+            val procRoot = File("/proc")
+            val entries = procRoot.listFiles { f -> f.isDirectory && f.name.all { it.isDigit() } } ?: return
+            for (dir in entries) {
+                val pid = dir.name.toIntOrNull() ?: continue
+                if (pid == myPid) continue
+                val comm = runCatching { File(dir, "comm").readText().trim() }.getOrNull() ?: continue
+                val lower = comm.lowercase(Locale.ROOT)
+                if (lower == "libproot.so" ||
+                    lower == "wineserver" ||
+                    lower == "wine" ||
+                    lower == "wineboot.exe" ||
+                    lower == "services.exe" ||
+                    lower == "winedevice.exe" ||
+                    lower == "plugplay.exe" ||
+                    lower == "svchost.exe" ||
+                    lower == "explorer.exe" ||
+                    lower == "rpcss.exe" ||
+                    lower == "rundll32.exe" ||
+                    lower.endsWith(".exe")
+                ) {
+                    runCatching { android.system.Os.kill(pid, android.system.OsConstants.SIGKILL) }
+                }
+            }
+        }
+    }
+
     private fun appendLog(line: String) {
         val timestamp = timeFormat.format(Date())
-        _logs.value = _logs.value + "[$timestamp] $line"
+        val entry = "[$timestamp] $line"
+        val snapshot = synchronized(logsLock) {
+            if (logsBuffer.size >= 1000) {
+                logsBuffer.removeFirst()
+            }
+            logsBuffer.addLast(entry)
+            logsBuffer.toList()
+        }
+        _logs.value = snapshot
     }
 }

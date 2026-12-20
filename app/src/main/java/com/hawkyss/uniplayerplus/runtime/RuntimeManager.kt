@@ -166,10 +166,15 @@ class RuntimeManager(private val context: Context) {
                     nestedWine.delete()
                 }
             }
-            // Marcar el prefijo como actualizado para evitar que wineboot tarde minutos re-inicializando
+            // Si container_pattern.tzst incluye .update-timestamp="disable" pero falta kernel32.dll,
+            // eliminarlo para que wineboot genere los enlaces/DLLs de system32 en el primer inicio.
             val timestampFile = File(prefixDir, ".update-timestamp")
-            if (!timestampFile.exists()) {
-                timestampFile.writeText((System.currentTimeMillis() / 1000L).toString())
+            val kernel32 = File(prefixDir, "drive_c/windows/system32/kernel32.dll")
+            if (timestampFile.isFile && !kernel32.exists()) {
+                val ts = runCatching { timestampFile.readText().trim() }.getOrDefault("")
+                if (ts.equals("disable", ignoreCase = true)) {
+                    timestampFile.delete()
+                }
             }
         } catch (_: Exception) {
             // Si falla, Wine creará el prefijo desde cero

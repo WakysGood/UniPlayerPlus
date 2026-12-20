@@ -271,7 +271,9 @@ class EmbeddedContainerManager(private val context: Context) {
                 args.add("${turnipLib.absolutePath}:/data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so")
             }
         }
-        if (dxvkDir != null) {
+        val forceWineD3dBuiltin = spec.environmentVariables["WINEDLLOVERRIDES"]
+            ?.contains("d3d11=b", ignoreCase = true) == true
+        if (dxvkDir != null && !forceWineD3dBuiltin) {
             installDxvkDllsIntoPrefix(dxvkDir, File(spec.prefixPath))
         }
 
@@ -364,11 +366,8 @@ class EmbeddedContainerManager(private val context: Context) {
                 val unityExtraArgs = if (spec.detection.isUnityProject) {
                     val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
                     val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
-                    // -force-gfx-direct: evita deadlocks del hilo GfxDeviceWorker en Box64 + WineD3D/VirGL.
-                    // -popupwindow: ventana sin bordes en (0,0) ajustada a la resolución objetivo.
                     val base = listOf(
                         "-logFile", "-",
-                        "-force-gfx-direct",
                         "-popupwindow",
                         "-screen-fullscreen", "0",
                         "-screen-width", wStr,

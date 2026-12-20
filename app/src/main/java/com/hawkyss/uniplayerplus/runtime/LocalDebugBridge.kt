@@ -53,6 +53,7 @@ class LocalDebugBridge(
         running.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
+        runCatching { executor.shutdownNow() }
     }
 
     private fun handleClient(socket: java.net.Socket) {

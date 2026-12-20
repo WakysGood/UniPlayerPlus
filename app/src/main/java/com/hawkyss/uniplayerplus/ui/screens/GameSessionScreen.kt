@@ -125,8 +125,10 @@ import com.hawkyss.uniplayerplus.runtime.GameSessionManager
 import com.hawkyss.uniplayerplus.runtime.SessionState
 import com.hawkyss.uniplayerplus.ui.theme.UniError
 import com.hawkyss.uniplayerplus.ui.theme.UniWarning
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private enum class OrientationMode(val label: String, val androidOrientation: Int) {
@@ -253,7 +255,7 @@ fun GameSessionScreen(
         }
 
         onDispose {
-            sessionManager.stopSession()
+            sessionManager.release()
             if (window != null) {
                 insetsController?.show(WindowInsetsCompat.Type.systemBars())
                 window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -269,12 +271,14 @@ fun GameSessionScreen(
         }
     }
 
-    // Preparar sesión y extraer contenedor base incluido si hace falta
+    // Preparar sesión y extraer contenedor base incluido si hace falta (fuera del hilo UI)
     LaunchedEffect(game?.id) {
         if (game != null) {
-            gameRepository.updateGame(game.copy(lastPlayed = System.currentTimeMillis()))
-            sessionManager.ensureBundledContainerIfNeeded()
-            sessionManager.prepareSession(game, currentSettings)
+            withContext(Dispatchers.IO) {
+                gameRepository.updateGame(game.copy(lastPlayed = System.currentTimeMillis()))
+                sessionManager.ensureBundledContainerIfNeeded()
+                sessionManager.prepareSession(game, currentSettings)
+            }
         }
     }
 
