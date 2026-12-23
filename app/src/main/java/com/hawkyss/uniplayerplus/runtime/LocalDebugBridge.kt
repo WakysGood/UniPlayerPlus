@@ -88,6 +88,11 @@ class LocalDebugBridge(
                     sessionManager.stopSession()
                     200 to JSONObject().put("ok", true).put("state", sessionManager.state.value.name)
                 }
+                "/smoke" -> {
+                    val exe = query["exe"]?.ifBlank { "winecfg" } ?: "winecfg"
+                    val started = sessionManager.launchSmokeTestForLastSession(exe)
+                    200 to JSONObject().put("ok", started).put("exe", exe)
+                }
                 "/input/click" -> {
                     val x = query["x"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 0.5f
                     val y = query["y"]?.toFloatOrNull()?.coerceIn(0f, 1f) ?: 0.5f
@@ -103,6 +108,16 @@ class LocalDebugBridge(
                     Thread.sleep(40)
                     sessionManager.sendKeyEvent(key, false)
                     200 to JSONObject().put("ok", true).put("key", key)
+                }
+                "/input/mode" -> {
+                    val m = query["mode"]?.lowercase() ?: "direct"
+                    val target = if (m.contains("touchpad") || m.contains("cursor")) {
+                        PointerMode.TOUCHPAD_CURSOR
+                    } else {
+                        PointerMode.TOUCH_DIRECT
+                    }
+                    sessionManager.inputController.pointerMode = target
+                    200 to JSONObject().put("ok", true).put("mode", target.name)
                 }
                 else -> 404 to JSONObject().put("error", "Not found: $path")
             }

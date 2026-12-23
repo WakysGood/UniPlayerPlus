@@ -144,7 +144,18 @@ class RuntimeManager(private val context: Context) {
         onStatus: (String) -> Unit = {}
     ) {
         val driveC = File(prefixDir, "drive_c")
-        if (driveC.isDirectory) return
+        val kernel32 = File(prefixDir, "drive_c/windows/system32/kernel32.dll")
+        val timestampFile = File(prefixDir, ".update-timestamp")
+        if (driveC.isDirectory) {
+            // Si una ejecución anterior de wineboot se interrumpió, system32 queda sin kernel32.dll
+            // pero .update-timestamp impide que Wine vuelva a poblar el prefijo.
+            if (!kernel32.exists() && timestampFile.isFile) {
+                if (timestampFile.delete()) {
+                    onStatus("WARN: Prefijo incompleto (falta kernel32.dll); regenerando con wineboot...")
+                }
+            }
+            return
+        }
         if (!assetExists("$BUNDLED_WINLATOR_DIR/container_pattern.tzst")) return
 
         val tempPattern = File(context.cacheDir, "bundled_container_pattern.tzst")
@@ -166,21 +177,131 @@ class RuntimeManager(private val context: Context) {
                     nestedWine.delete()
                 }
             }
-            // Si container_pattern.tzst incluye .update-timestamp="disable" pero falta kernel32.dll,
+            // Si container_pattern.tzst incluye .update-timestamp pero falta kernel32.dll,
             // eliminarlo para que wineboot genere los enlaces/DLLs de system32 en el primer inicio.
-            val timestampFile = File(prefixDir, ".update-timestamp")
-            val kernel32 = File(prefixDir, "drive_c/windows/system32/kernel32.dll")
             if (timestampFile.isFile && !kernel32.exists()) {
-                val ts = runCatching { timestampFile.readText().trim() }.getOrDefault("")
-                if (ts.equals("disable", ignoreCase = true)) {
-                    timestampFile.delete()
-                }
+                timestampFile.delete()
             }
         } catch (_: Exception) {
             // Si falla, Wine creará el prefijo desde cero
         } finally {
             tempPattern.takeIf { it.exists() }?.delete()
         }
+    }
+
+    /**
+     * Crea /etc/hosts en el rootfs si falta. Sin él, glibc resuelve "localhost" (hostname de Android)
+     * vía DNS y Wine/Unity esperan timeouts de ~10 s en cada getaddrinfo durante el arranque.
+     */
+    fun ensureContainerNetworkConfig(rootfsDir: File, onLog: (String) -> Unit = {}) {
+        runCatching {
+            val etc = File(rootfsDir, "etc").apply { mkdirs() }
+            val hosts = File(etc, "hosts")
+            if (!hosts.isFile || !hosts.readText().contains("localhost")) {
+                hosts.writeText(
+                    "127.0.0.1 localhost localhost.localdomain\n" +
+                        "::1 localhost ip6-localhost ip6-loopback\n"
+                )
+                onLog("Red del contenedor: /etc/hosts creado (evita timeouts DNS al iniciar).")
+            }
+            val hostname = File(etc, "hostname")
+            if (!hostname.isFile) hostname.writeText("localhost\n")
+        }.onFailure { onLog("WARN: No se pudo escribir /etc/hosts: ${it.message}") }
+    }
+
+    /**
+     * Parches binarios de compatibilidad sobre DLLs builtin de Wine.
+     *
+     * iphlpapi.dll!GetAdaptersAddresses corrompe su lista de adaptadores bajo PRoot/Android y
+     * crashea en free_adapters (Unity IL2CPP la llama tras cargar la primera escena). Se fuerza a
+     * devolver ERROR_NO_DATA (sin adaptadores), igual que un equipo sin red.
+     */
+    fun applyWineCompatPatches(rootfsDir: File, prefixDir: File, onLog: (String) -> Unit = {}) {
+        val targets = listOf(
+            File(rootfsDir, "opt/wine/lib/wine/x86_64-windows/iphlpapi.dll"),
+            File(prefixDir, "drive_c/windows/system32/iphlpapi.dll")
+        )
+        targets.forEach { dll ->
+            val result = runCatching { patchExportToReturn(dll, "GetAdaptersAddresses", ERROR_NO_DATA) }
+                .getOrElse { PatchResult.FAILED }
+            if (result == PatchResult.PATCHED) {
+                onLog("Parche Wine aplicado: ${dll.name}!GetAdaptersAddresses -> ERROR_NO_DATA")
+            }
+        }
+    }
+
+    private enum class PatchResult { PATCHED, ALREADY, SKIPPED, FAILED }
+
+    private fun patchExportToReturn(dll: File, exportName: String, returnValue: Int): PatchResult {
+        if (!dll.isFile) return PatchResult.SKIPPED
+        val data = dll.readBytes()
+        val offset = findPeExportFileOffset(data, exportName) ?: return PatchResult.SKIPPED
+        if (offset + 8 > data.size) return PatchResult.SKIPPED
+        // mov eax, imm32 ; ret
+        val patch = byteArrayOf(
+            0xB8.toByte(),
+            (returnValue and 0xFF).toByte(),
+            ((returnValue shr 8) and 0xFF).toByte(),
+            ((returnValue shr 16) and 0xFF).toByte(),
+            ((returnValue shr 24) and 0xFF).toByte(),
+            0xC3.toByte()
+        )
+        if ((patch.indices).all { data[offset + it] == patch[it] }) return PatchResult.ALREADY
+        // Prólogo hotpatch x86_64 de Wine: lea 0x0(%rsp),%rsp
+        val hotpatch = byteArrayOf(0x48, 0x8D.toByte(), 0xA4.toByte(), 0x24, 0, 0, 0, 0)
+        if (!(hotpatch.indices).all { data[offset + it] == hotpatch[it] }) return PatchResult.SKIPPED
+        java.io.RandomAccessFile(dll, "rw").use { raf ->
+            raf.seek(offset.toLong())
+            raf.write(patch)
+        }
+        return PatchResult.PATCHED
+    }
+
+    private fun findPeExportFileOffset(data: ByteArray, exportName: String): Int? {
+        val bb = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        if (data.size < 0x40 || bb.getShort(0).toInt() != 0x5A4D) return null
+        val pe = bb.getInt(0x3C)
+        if (pe <= 0 || pe + 24 > data.size || bb.getInt(pe) != 0x00004550) return null
+        val numSections = bb.getShort(pe + 6).toInt() and 0xFFFF
+        val optSize = bb.getShort(pe + 20).toInt() and 0xFFFF
+        val opt = pe + 24
+        val magic = bb.getShort(opt).toInt() and 0xFFFF
+        val dataDirOffset = if (magic == 0x20B) opt + 112 else opt + 96
+        val exportRva = bb.getInt(dataDirOffset)
+        if (exportRva == 0) return null
+        val secTable = opt + optSize
+        fun rvaToOffset(rva: Int): Int? {
+            for (i in 0 until numSections) {
+                val s = secTable + i * 40
+                val vsize = bb.getInt(s + 8)
+                val va = bb.getInt(s + 12)
+                val rsize = bb.getInt(s + 16)
+                val raw = bb.getInt(s + 20)
+                if (rva >= va && rva < va + maxOf(vsize, rsize)) return raw + (rva - va)
+            }
+            return null
+        }
+        val exp = rvaToOffset(exportRva) ?: return null
+        val numNames = bb.getInt(exp + 24)
+        val funcs = rvaToOffset(bb.getInt(exp + 28)) ?: return null
+        val names = rvaToOffset(bb.getInt(exp + 32)) ?: return null
+        val ords = rvaToOffset(bb.getInt(exp + 36)) ?: return null
+        val target = exportName.toByteArray(Charsets.US_ASCII)
+        for (i in 0 until numNames) {
+            val nameOff = rvaToOffset(bb.getInt(names + i * 4)) ?: continue
+            if (nameOff + target.size >= data.size) continue
+            var match = data[nameOff + target.size] == 0.toByte()
+            var j = 0
+            while (match && j < target.size) {
+                if (data[nameOff + j] != target[j]) match = false
+                j++
+            }
+            if (!match) continue
+            val ord = bb.getShort(ords + i * 2).toInt() and 0xFFFF
+            val funcRva = bb.getInt(funcs + ord * 4)
+            return rvaToOffset(funcRva)
+        }
+        return null
     }
 
     /**
@@ -342,6 +463,90 @@ class RuntimeManager(private val context: Context) {
             tempRootfs.takeIf { it.exists() }?.delete()
             tempPatches.takeIf { it.exists() }?.delete()
             tempPulse.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Extrae vortek-3.0.tzst (libvulkan_vortek.so + vortek_icd.aarch64.json) dentro del rootfs
+     * y asegura permisos de ejecución para que Wine/DXVK puedan cargar el ICD Vulkan de Vortek.
+     */
+    fun ensureBundledVortekInstalled(
+        rootfsDir: File,
+        onLog: (String) -> Unit = {}
+    ): Boolean {
+        val assetPath = "$BUNDLED_WINLATOR_DIR/graphics_driver/vortek-3.0.tzst"
+        val targetLib = File(rootfsDir, "usr/lib/libvulkan_vortek.so")
+        val targetIcd = File(rootfsDir, "usr/share/vulkan/icd.d/vortek_icd.aarch64.json")
+        if (targetLib.isFile && targetIcd.isFile) {
+            runCatching { Os.chmod(targetLib.absolutePath, 493) } // 0755
+            return true
+        }
+        if (!assetExists(assetPath)) {
+            onLog("WARN: No se encontró $assetPath en assets.")
+            return false
+        }
+        val tempArchive = File(context.cacheDir, "bundled_vortek_3.0.tzst")
+        return try {
+            onLog("Instalando driver Vulkan Vortek 3.0 en el rootfs...")
+            copyAssetToFile(assetPath, tempArchive)
+            extractArchiveInto(tempArchive, rootfsDir, rootfsDir.canonicalPath)
+            if (targetLib.isFile) {
+                runCatching { Os.chmod(targetLib.absolutePath, 493) } // 0755
+            }
+            val ok = targetLib.isFile && targetIcd.isFile
+            if (ok) {
+                onLog("Vortek 3.0 listo: ${targetLib.name} (${targetLib.length() / 1024} KB) + ${targetIcd.name}")
+            } else {
+                onLog("WARN: Extracción de vortek-3.0.tzst incompleta (lib=${targetLib.isFile}, icd=${targetIcd.isFile}).")
+            }
+            ok
+        } catch (e: Exception) {
+            onLog("WARN: Error instalando Vortek 3.0: ${e.message}")
+            false
+        } finally {
+            tempArchive.takeIf { it.exists() }?.delete()
+        }
+    }
+
+    /**
+     * Inyecta las DLLs de DXVK 1.10.3 (d3d11.dll, dxgi.dll, d3d10core.dll, d3d9.dll) en
+     * drive_c/windows/system32 (64-bit) y drive_c/windows/syswow64 (32-bit) del prefijo Wine.
+     */
+    fun ensureBundledDxvk1103Installed(
+        prefixDir: File,
+        onLog: (String) -> Unit = {}
+    ): Boolean {
+        val assetPath = "$BUNDLED_WINLATOR_DIR/dxwrapper/dxvk-1.10.3.tzst"
+        val windowsDir = File(prefixDir, "drive_c/windows").apply { mkdirs() }
+        val marker = File(windowsDir, ".uni_dxvk_version")
+        val d3d11 = File(windowsDir, "system32/d3d11.dll")
+        val dxgi = File(windowsDir, "system32/dxgi.dll")
+        val current = runCatching { marker.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()
+        if (current == "dxvk-1.10.3" && d3d11.isFile && dxgi.isFile) {
+            return true
+        }
+        if (!assetExists(assetPath)) {
+            onLog("WARN: No se encontró $assetPath en assets.")
+            return false
+        }
+        val tempArchive = File(context.cacheDir, "bundled_dxvk_1.10.3.tzst")
+        return try {
+            onLog("Inyectando DXVK 1.10.3 (system32 + syswow64) en el prefijo Wine...")
+            copyAssetToFile(assetPath, tempArchive)
+            extractArchiveInto(tempArchive, windowsDir, windowsDir.canonicalPath)
+            val ok = d3d11.isFile && dxgi.isFile
+            if (ok) {
+                runCatching { marker.writeText("dxvk-1.10.3") }
+                onLog("DXVK 1.10.3 instalado en prefijo (d3d11=${d3d11.length() / 1024} KB, dxgi=${dxgi.length() / 1024} KB).")
+            } else {
+                onLog("WARN: No se encontraron d3d11.dll/dxgi.dll tras extraer dxvk-1.10.3.tzst.")
+            }
+            ok
+        } catch (e: Exception) {
+            onLog("WARN: Error inyectando DXVK 1.10.3: ${e.message}")
+            false
+        } finally {
+            tempArchive.takeIf { it.exists() }?.delete()
         }
     }
 
@@ -1674,5 +1879,6 @@ class RuntimeManager(private val context: Context) {
         private const val PREFS_NAME = "uniplayerplus_runtimes_prefs"
         private const val KEY_INSTALLED = "installed_runtimes_json"
         private const val KEY_BUNDLED_ROOTFS_INSTALLED = "bundled_rootfs_installed"
+        private const val ERROR_NO_DATA = 232
     }
 }

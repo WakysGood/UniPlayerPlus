@@ -14,8 +14,13 @@ data class UnityDetectionResult(
     val backend: UnityBackend,
     val architecture: String,
     val executableName: String,
-    val resolvedFolder: String?
-)
+    val resolvedFolder: String?,
+    val defaultScreenWidth: Int? = null,
+    val defaultScreenHeight: Int? = null
+) {
+    val isPortrait: Boolean
+        get() = defaultScreenWidth != null && defaultScreenHeight != null && defaultScreenHeight > defaultScreenWidth
+}
 
 object UnityGameDetector {
 
@@ -64,13 +69,83 @@ object UnityGameDetector {
         val architecture = detectPeArchitecture(execFile)
             ?: if (hasIl2Cpp || File(folder, "UnityCrashHandler64.exe").exists()) "x86_64" else "x86"
 
+        val nativeRes = if (isUnity) detectDefaultResolution(dataFolder) else null
+
         return UnityDetectionResult(
             isUnityProject = isUnity,
             backend = backend,
             architecture = architecture,
             executableName = executableName,
-            resolvedFolder = folder.absolutePath
+            resolvedFolder = folder.absolutePath,
+            defaultScreenWidth = nativeRes?.first,
+            defaultScreenHeight = nativeRes?.second
         )
+    }
+
+    /**
+     * Lee defaultScreenWidth y defaultScreenHeight desde *_Data/globalgamemanagers
+     * (usando app.info como ancla del bloque PlayerSettings) para detectar juegos verticales vs horizontales.
+     */
+    private fun detectDefaultResolution(dataFolder: File?): Pair<Int, Int>? {
+        if (dataFolder == null || !dataFolder.isDirectory) return null
+        val ggm = File(dataFolder, "globalgamemanagers")
+        if (!ggm.isFile || ggm.length() <= 0L || ggm.length() > 8L * 1024L * 1024L) return null
+        return try {
+            val bytes = ggm.readBytes()
+            val anchors = mutableListOf<ByteArray>()
+            val appInfo = File(dataFolder, "app.info")
+            if (appInfo.isFile) {
+                appInfo.readLines()
+                    .map { it.trim() }
+                    .filter { it.length >= 2 }
+                    .forEach { anchors.add(it.toByteArray(Charsets.UTF_8)) }
+            }
+            for (anchor in anchors) {
+                val idx = indexOfBytes(bytes, anchor)
+                if (idx < 0) continue
+                // PlayerSettings guarda defaultScreenWidth y defaultScreenHeight justo después de company/productName
+                val start = ((idx + anchor.size + 3) and 3.inv())
+                val end = (idx + 320).coerceAtMost(bytes.size - 8)
+                var off = start
+                while (off <= end) {
+                    val w = readLeInt(bytes, off)
+                    val h = readLeInt(bytes, off + 4)
+                    if (isPlausibleResolution(w, h)) {
+                        return w to h
+                    }
+                    off += 4
+                }
+            }
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isPlausibleResolution(w: Int, h: Int): Boolean {
+        if (w !in 320..4320 || h !in 320..4320) return false
+        val ratio = maxOf(w, h).toFloat() / minOf(w, h).toFloat()
+        if (ratio > 2.6f) return false
+        // Las resoluciones estándar de Unity suelen ser múltiplos de 8 o 10 (ej. 1080x1920, 1280x720, 1920x1080, 720x1280, 600x1024)
+        return (w % 4 == 0) && (h % 4 == 0)
+    }
+
+    private fun readLeInt(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+        if (needle.isEmpty() || needle.size > haystack.size) return -1
+        outer@ for (i in 0..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
+            }
+            return i
+        }
+        return -1
     }
 
     /**

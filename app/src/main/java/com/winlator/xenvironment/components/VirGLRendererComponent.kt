@@ -47,6 +47,11 @@ class VirGLRendererComponent(
     private var readbackBuffer: ByteBuffer? = null
     private val prevFboArr = IntArray(1)
     private val prevAlignArr = IntArray(1)
+    private val prevPackBufArr = IntArray(1)
+    private val prevRowLenArr = IntArray(1)
+    private val prevSkipPixArr = IntArray(1)
+    private val prevSkipRowsArr = IntArray(1)
+    private val prevReadBufArr = IntArray(1)
 
     private var boundSocket: LocalSocket? = null
     private var serverSocket: LocalServerSocket? = null
@@ -94,22 +99,55 @@ class VirGLRendererComponent(
 
             GLES30.glGetIntegerv(GLES30.GL_READ_FRAMEBUFFER_BINDING, prevFboArr, 0)
             GLES30.glGetIntegerv(GLES30.GL_PACK_ALIGNMENT, prevAlignArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_PIXEL_PACK_BUFFER_BINDING, prevPackBufArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_PACK_ROW_LENGTH, prevRowLenArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_PACK_SKIP_PIXELS, prevSkipPixArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_PACK_SKIP_ROWS, prevSkipRowsArr, 0)
+            GLES30.glGetIntegerv(GLES30.GL_READ_BUFFER, prevReadBufArr, 0)
+
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
             GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, framebuffer)
+            GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
             val fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_READ_FRAMEBUFFER)
             GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+            GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, 0)
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, 0)
             GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
             val glErr = GLES30.glGetError()
+
             GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, prevAlignArr[0].coerceAtLeast(1))
+            GLES30.glPixelStorei(GLES30.GL_PACK_ROW_LENGTH, prevRowLenArr[0])
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_PIXELS, prevSkipPixArr[0])
+            GLES30.glPixelStorei(GLES30.GL_PACK_SKIP_ROWS, prevSkipRowsArr[0])
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, prevPackBufArr[0])
+            if (prevReadBufArr[0] != 0) {
+                GLES30.glReadBuffer(prevReadBufArr[0])
+            }
             GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, prevFboArr[0])
 
-            flushCount.incrementAndGet()
-            if (isFirst) {
+            val n = flushCount.incrementAndGet()
+            if (n <= 10 || n % 60L == 0L) {
+                var nonZero = 0
+                var maxC = 0
+                val step = ((w * h) / 64).coerceAtLeast(1)
+                var px = 0
+                while (px < w * h) {
+                    val idx = px * 4
+                    val r0 = buf.get(idx).toInt() and 0xFF
+                    val g0 = buf.get(idx + 1).toInt() and 0xFF
+                    val b0 = buf.get(idx + 2).toInt() and 0xFF
+                    val m = maxOf(r0, g0, b0)
+                    if (m > 0) nonZero++
+                    if (m > maxC) maxC = m
+                    px += step
+                }
                 val mid = ((h / 2) * w + (w / 2)) * 4
                 val r = buf.get(mid).toInt() and 0xFF
                 val g = buf.get(mid + 1).toInt() and 0xFF
                 val b = buf.get(mid + 2).toInt() and 0xFF
                 val a = buf.get(mid + 3).toInt() and 0xFF
-                onLog("VirGL flushFrontbuffer drawable=0x${drawableId.toString(16)} fbo=$framebuffer ${w}x${h} status=0x${fboStatus.toString(16)} err=0x${glErr.toString(16)} center=($r,$g,$b,$a)")
+                onLog("VirGL flush #$n drawable=0x${drawableId.toString(16)} fbo=$framebuffer ${w}x${h} status=0x${fboStatus.toString(16)} err=0x${glErr.toString(16)} center=($r,$g,$b,$a) nonZero=$nonZero max=$maxC")
             }
             if (fboStatus == GLES30.GL_FRAMEBUFFER_COMPLETE && glErr == GLES30.GL_NO_ERROR) {
                 buf.position(0)

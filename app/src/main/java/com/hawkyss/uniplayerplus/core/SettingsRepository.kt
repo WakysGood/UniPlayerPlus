@@ -57,6 +57,7 @@ class SettingsRepository(context: Context) {
             put("defaultLandscape", s.defaultLandscape)
             put("showFpsCounter", s.showFpsCounter)
             put("gamesFolder", s.gamesFolder)
+            put("runtimeBackend", s.runtimeBackend)
             put("touchControlsEnabled", s.touchControlsEnabled)
             put("controlsOpacity", s.controlsOpacity.toDouble())
             put("visualNovelMode", s.visualNovelMode)
@@ -84,6 +85,7 @@ class SettingsRepository(context: Context) {
                 defaultLandscape = o.optBoolean("defaultLandscape", d.defaultLandscape),
                 showFpsCounter = o.optBoolean("showFpsCounter", d.showFpsCounter),
                 gamesFolder = o.optString("gamesFolder", d.gamesFolder),
+                runtimeBackend = o.optString("runtimeBackend", d.runtimeBackend),
                 touchControlsEnabled = o.optBoolean("touchControlsEnabled", d.touchControlsEnabled),
                 controlsOpacity = o.optDouble("controlsOpacity", d.controlsOpacity.toDouble()).toFloat(),
                 visualNovelMode = o.optBoolean("visualNovelMode", d.visualNovelMode),

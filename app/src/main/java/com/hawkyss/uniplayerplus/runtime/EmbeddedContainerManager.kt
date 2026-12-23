@@ -176,7 +176,8 @@ class EmbeddedContainerManager(private val context: Context) {
         spec: LaunchSpec,
         gameFolder: String,
         runtimes: List<RuntimePackage>,
-        forceGlCore: Boolean = false
+        forceGlCore: Boolean = false,
+        overrideExe: String? = null
     ): ProotCommandResult {
         val prootBinary = resolveProotBinary()?.absolutePath
             ?: File(nativeLibDir, "libproot.so").absolutePath
@@ -244,6 +245,9 @@ class EmbeddedContainerManager(private val context: Context) {
             args.add("-b")
             args.add("${usrHost.absolutePath}:/data/data/com.winlator/files/rootfs/usr")
         }
+        val shmDir = File(tmpDir, "shm").apply { mkdirs() }
+        args.add("-b")
+        args.add("${shmDir.absolutePath}:/dev/shm")
         args.add("-b")
         args.add("${tmpDir.absolutePath}:/data/data/com.winlator/files/rootfs/tmp")
         args.add("-b")
@@ -358,22 +362,34 @@ class EmbeddedContainerManager(private val context: Context) {
                     "shell=direct-exec"
                 }
                 val hasMountedGameFolder = gameFolder.isNotBlank() && File(gameFolder).isDirectory
-                val gameExe = if (hasMountedGameFolder && wineBin != null) {
-                    "D:\\${spec.detection.executableName}"
-                } else {
-                    "/mnt/game/${spec.detection.executableName}"
+                val gameExe = when {
+                    !overrideExe.isNullOrBlank() -> overrideExe
+                    hasMountedGameFolder && wineBin != null -> "D:\\${spec.detection.executableName}"
+                    else -> "/mnt/game/${spec.detection.executableName}"
                 }
-                val unityExtraArgs = if (spec.detection.isUnityProject) {
-                    val res = spec.environmentVariables["UNI_TARGET_RESOLUTION"]
-                    val (wStr, hStr) = if (res == "1920x1080") "1920" to "1080" else "1280" to "720"
+                val unityExtraArgs = if (overrideExe.isNullOrBlank() && spec.detection.isUnityProject) {
+                    val forceResFile = File(tmpDir, ".uni_force_res")
+                    val forced = if (forceResFile.isFile) runCatching { forceResFile.readText().trim() }.getOrNull() else null
+                    val res = forced?.takeIf { it.contains("x") } ?: spec.environmentVariables["UNI_TARGET_RESOLUTION"]
+                    val (wStr, hStr) = when {
+                        res != null && res.contains("x") -> {
+                            val parts = res.split("x")
+                            if (parts.size == 2 && parts[0].toIntOrNull() != null && parts[1].toIntOrNull() != null) {
+                                parts[0] to parts[1]
+                            } else if (spec.detection.isPortrait) "480" to "854" else "854" to "480"
+                        }
+                        spec.detection.isPortrait -> "480" to "854"
+                        else -> "854" to "480"
+                    }
                     val base = listOf(
                         "-logFile", "-",
                         "-popupwindow",
                         "-screen-fullscreen", "0",
+                        "-screen-quality", "Fastest",
                         "-screen-width", wStr,
                         "-screen-height", hStr
                     )
-                    if (forceGlCore) base + "-force-glcore" else base
+                    if (forceGlCore) base + "-force-glcore" else base + "-force-d3d11"
                 } else {
                     emptyList()
                 }

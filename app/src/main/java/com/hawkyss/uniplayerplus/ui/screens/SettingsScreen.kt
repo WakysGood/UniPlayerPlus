@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.dp
 import com.hawkyss.uniplayerplus.core.GameItem
 import com.hawkyss.uniplayerplus.core.GameRepository
 import com.hawkyss.uniplayerplus.core.GameSettings
+import com.hawkyss.uniplayerplus.core.RuntimeBackend
 import com.hawkyss.uniplayerplus.core.SettingsRepository
 import com.hawkyss.uniplayerplus.runtime.RuntimeManager
 import kotlinx.coroutines.launch
@@ -146,6 +147,7 @@ fun SettingsScreen(
     var defaultLandscape by remember { mutableStateOf(initialSettings.defaultLandscape) }
     var showFpsCounter by remember { mutableStateOf(initialSettings.showFpsCounter) }
     var gamesFolder by remember { mutableStateOf(initialSettings.gamesFolder) }
+    var runtimeBackend by remember { mutableStateOf(initialSettings.runtimeBackend) }
 
     // Estado local: Gamepad / Controles
     var touchControlsEnabled by remember { mutableStateOf(initialSettings.touchControlsEnabled) }
@@ -179,6 +181,7 @@ fun SettingsScreen(
         defaultLandscape = s.defaultLandscape
         showFpsCounter = s.showFpsCounter
         gamesFolder = s.gamesFolder
+        runtimeBackend = s.runtimeBackend
         touchControlsEnabled = s.touchControlsEnabled
         controlsOpacity = s.controlsOpacity
         visualNovelMode = s.visualNovelMode
@@ -201,6 +204,7 @@ fun SettingsScreen(
         defaultLandscape = defaultLandscape,
         showFpsCounter = showFpsCounter,
         gamesFolder = gamesFolder,
+        runtimeBackend = runtimeBackend,
         touchControlsEnabled = touchControlsEnabled,
         controlsOpacity = controlsOpacity,
         visualNovelMode = visualNovelMode,
@@ -382,6 +386,15 @@ fun SettingsScreen(
                         title = "Carpeta de juegos",
                         value = gamesFolder,
                         onClick = { showMessage("Selección de carpeta pendiente") }
+                    )
+                    SettingsDropdownRow(
+                        label = "Backend de ejecución",
+                        options = RuntimeBackend.entries.map { it.label },
+                        selected = RuntimeBackend.fromId(runtimeBackend).label,
+                        onSelected = { label ->
+                            runtimeBackend = RuntimeBackend.entries.firstOrNull { it.label == label }?.id
+                                ?: RuntimeBackend.BIONIC_NATIVE.id
+                        }
                     )
                 }
             }

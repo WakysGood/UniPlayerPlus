@@ -55,15 +55,15 @@ class LaunchConfigBuilder(private val filesDir: File) {
 
         val env = linkedMapOf<String, String>()
         env["WINEPREFIX"] = prefixPath
-        env["WINEDEBUG"] = "fixme-all,err+all,fixme+winediag"
-        // Evitar deadlocks de futex/eventfd bajo PRoot en Android
-        env["WINEESYNC"] = "0"
+        env["WINEDEBUG"] = "-all"
+        // Activar Esync (eventfd) para reducir syscalls a wineserver; mantener Fsync desactivado en kernel Android
+        env["WINEESYNC"] = "1"
         env["WINEFSYNC"] = "0"
         if (settings.wineVersion == "Wine 9.20 (WoW64)" || settings.wineVersion.contains("Integrado", ignoreCase = true)) {
             env["UNI_WINE_PREFER_BUILTIN"] = "1"
         }
 
-        // Box64
+        // Box64 (modo rendimiento sin overhead de logs por defecto)
         env["BOX64_LOG"] = "0"
         env["BOX64_NOBANNER"] = "1"
         env["BOX64_NORCFILES"] = "0"
@@ -75,58 +75,56 @@ class LaunchConfigBuilder(private val filesDir: File) {
                     env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
                     env["BOX64_DYNAREC_FASTNAN"] = "0"
                     env["BOX64_DYNAREC_FASTROUND"] = "0"
-                    env["BOX64_DYNAREC_STRONGMEM"] = "2"
-                    env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
+                    env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                    env["BOX64_DYNAREC_CALLRET"] = "1"
+                    env["BOX64_DYNAREC_WAIT"] = "0"
                     env["BOX64_DYNAREC_BIGBLOCK"] = "0"
                 }
-                "Rendimiento" -> {
-                    env["BOX64_DYNAREC_SAFEFLAGS"] = "0"
+                else -> { // Estable + rápido para Unity IL2CPP en ARM64 (MediaTek/Mali)
+                    if (detection.isUnityProject) {
+                        env["BOX64_UNITYPLAYER"] = "1"
+                    }
+                    env["BOX64_DYNAREC_STRONGMEM"] = "1"
+                    env["BOX64_DYNAREC_WEAKBARRIER"] = "2"
+                    env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
                     env["BOX64_DYNAREC_FASTNAN"] = "1"
                     env["BOX64_DYNAREC_FASTROUND"] = "1"
-                    env["BOX64_DYNAREC_BIGBLOCK"] = "2"
-                    if (detection.isUnityProject) {
-                        env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
-                    }
-                }
-                else -> { // Equilibrado: Unity IL2CPP/Mono requiere STRONGMEM=2 + SAFEFLAGS=2 + BIGBLOCK=0 en ARM64
-                    if (detection.isUnityProject) {
-                        env["BOX64_DYNAREC_SAFEFLAGS"] = "2"
-                        env["BOX64_DYNAREC_FASTNAN"] = "1"
-                        env["BOX64_DYNAREC_FASTROUND"] = "1"
-                        env["BOX64_DYNAREC_STRONGMEM"] = "2"
-                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
-                        env["BOX64_DYNAREC_BIGBLOCK"] = "0"
-                    } else {
-                        env["BOX64_DYNAREC_SAFEFLAGS"] = "1"
-                        env["BOX64_DYNAREC_FASTNAN"] = "1"
-                        env["BOX64_DYNAREC_FASTROUND"] = "1"
-                        env["BOX64_DYNAREC_STRONGMEM"] = "1"
-                        env["BOX64_DYNAREC_WEAKBARRIER"] = "1"
-                    }
+                    env["BOX64_DYNAREC_BIGBLOCK"] = "3"
+                    env["BOX64_DYNAREC_FORWARD"] = "512"
+                    env["BOX64_DYNAREC_CALLRET"] = "1"
+                    env["BOX64_DYNAREC_WAIT"] = "0"
+                    env["BOX64_DYNACACHE"] = "1"
+                    env["BOX64_DYNACACHE_FOLDER"] = "/mnt/prefix/box64_dynacache"
                 }
             }
         } else {
             env["BOX64_DYNAREC"] = "0"
         }
 
-        // DXVK / Gráficos
-        if (settings.showFpsCounter) {
-            env["DXVK_HUD"] = "fps,frametimes"
-        }
+        // DXVK / Gráficos (HUD de perfilado para diagnóstico, caché persistente de shaders)
+        env["DXVK_HUD"] = "fps,frametimes,drawcalls,submissions,compiler"
+        env["DXVK_LOG_LEVEL"] = "none"
+        env["DXVK_STATE_CACHE"] = "1"
+        env["DXVK_STATE_CACHE_PATH"] = "/mnt/prefix/dxvk_cache"
+        env["DXVK_CONFIG"] =
+            "dxvk.maxChunkSize = 32; dxvk.maxMemoryBudget = 2048; d3d11.maxFeatureLevel = 11_0; dxgi.maxDeviceMemory = 2048; dxgi.maxSharedMemory = 2048; " +
+                "d3d11.relaxedBarriers = True; d3d11.ignoreGraphicsBarriers = True; dxgi.maxFrameLatency = 3; dxgi.syncInterval = 0; " +
+                "dxvk.numCompilerThreads = 4; d3d11.allowMapFlagNoWait = True; d3d11.cachedDynamicResources = a; d3d11.maxImplicitDiscardSize = 1024; " +
+                "d3d11.samplerAnisotropy = 0;"
+        val isPortraitGame = detection.isPortrait || !settings.defaultLandscape
         when (settings.resolutionLimit) {
             "720p" -> {
                 env["WINE_FULLSCREEN_FSR"] = "1"
                 env["WINE_FULLSCREEN_FSR_STRENGTH"] = "2"
-                env["UNI_TARGET_RESOLUTION"] = "1280x720"
+                env["UNI_TARGET_RESOLUTION"] = if (isPortraitGame) "480x854" else "854x480"
             }
             "1080p" -> {
                 env["WINE_FULLSCREEN_FSR"] = "0"
-                env["UNI_TARGET_RESOLUTION"] = "1920x1080"
+                env["UNI_TARGET_RESOLUTION"] = if (isPortraitGame) "720x1280" else "1280x720"
             }
             else -> {
                 env["WINE_FULLSCREEN_FSR"] = "0"
-                env["UNI_TARGET_RESOLUTION"] = "native"
+                env["UNI_TARGET_RESOLUTION"] = if (isPortraitGame) "480x854" else "854x480"
             }
         }
         env["UNI_FPS_LIMIT"] = when (settings.fpsLimit) {

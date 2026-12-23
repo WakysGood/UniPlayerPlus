@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +39,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -101,7 +104,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import com.hawkyss.uniplayerplus.runtime.PointerMode
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -132,9 +139,9 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 private enum class OrientationMode(val label: String, val androidOrientation: Int) {
-    LANDSCAPE("Horizontal", ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE),
+    LANDSCAPE("Horizontal", ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE),
     REVERSE_LANDSCAPE("Horizontal invertida", ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE),
-    PORTRAIT("Vertical", ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+    PORTRAIT("Vertical", ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
 }
 
 private val KEY_OPTIONS = listOf(
@@ -185,7 +192,8 @@ fun GameSessionScreen(
     var showTerminalPanel by remember { mutableStateOf(false) }
     var clearedLogOffset by remember { mutableIntStateOf(0) }
     var audioMuted by remember { mutableStateOf(false) }
-    var scalingMode by remember { mutableStateOf("Ajustar") }
+    var avoidCutout by remember { mutableStateOf(true) }
+    var scalingMode by remember { mutableStateOf("Llenar pantalla") }
     var orientationMode by remember(currentSettings.defaultLandscape) {
         mutableStateOf(
             if (currentSettings.defaultLandscape) OrientationMode.LANDSCAPE
@@ -193,43 +201,52 @@ fun GameSessionScreen(
         )
     }
 
+    // Modo de puntero (Táctil Directo vs Touchpad estilo Linux Mint) y sensibilidad
+    var pointerMode by remember { mutableStateOf(sessionManager.inputController.pointerMode) }
+    var touchpadSensitivity by remember { mutableFloatStateOf(sessionManager.inputController.touchpadSensitivity) }
+
     // Teclado virtual
     var virtualKeyboardVisible by remember { mutableStateOf(false) }
     var keyboardBuffer by remember { mutableStateOf("") }
     val keyboardFocusRequester = remember { FocusRequester() }
 
-    // Estado de cursor táctil / ratón
-    var cursorNormX by remember { mutableFloatStateOf(0.5f) }
-    var cursorNormY by remember { mutableFloatStateOf(0.5f) }
-    var clickPulseColor by remember { mutableStateOf<Color?>(null) }
-
-    // Primer frame gráfico confirmado por el servidor X11 embebido
+    // Primer frame gráfico confirmado, progreso real por fases y orientación detectada del juego
     val firstFrameConfirmed by sessionManager.firstFrameReady.collectAsState()
+    val loadingProgress by sessionManager.loadingProgress.collectAsState()
+    val detectedPortrait by sessionManager.detectedPortrait.collectAsState()
 
-    // Detector de tiempo sin salida nueva (>15 s)
-    var stalledTimeoutReached by remember { mutableStateOf(false) }
-    LaunchedEffect(state, logs.size) {
-        if (state == SessionState.RUNNING || state == SessionState.PREPARING) {
-            stalledTimeoutReached = false
-            delay(15_000L)
-            stalledTimeoutReached = true
-        } else {
-            stalledTimeoutReached = false
+    LaunchedEffect(detectedPortrait) {
+        when (detectedPortrait) {
+            true -> orientationMode = OrientationMode.PORTRAIT
+            false -> if (orientationMode == OrientationMode.PORTRAIT) {
+                orientationMode = OrientationMode.LANDSCAPE
+            }
+            null -> Unit
         }
     }
 
-    LaunchedEffect(clickPulseColor) {
-        if (clickPulseColor != null) {
-            delay(180L)
-            clickPulseColor = null
-        }
+    LaunchedEffect(scalingMode, state) {
+        sessionManager.setScalingMode(scalingMode == "Ajustar")
     }
 
-    // Orientación durante la sesión y pantalla completa inmersiva real
+    // Orientación durante la sesión y pantalla completa inmersiva real (se reafirma al cambiar orientación)
     val previousOrientation = remember(activity) { activity?.requestedOrientation }
     LaunchedEffect(activity, orientationMode) {
         if (activity != null) {
             activity.requestedOrientation = orientationMode.androidOrientation
+            val w = activity.window
+            if (w != null) {
+                val controller = WindowCompat.getInsetsController(w, view)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    w.attributes = w.attributes.apply {
+                        layoutInDisplayCutoutMode =
+                            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                    }
+                }
+            }
         }
     }
     DisposableEffect(Unit) {
@@ -286,27 +303,8 @@ fun GameSessionScreen(
         if (clearedLogOffset <= logs.size) logs.drop(clearedLogOffset) else logs
     }
 
-    val loadingStage = remember(state, logs) {
-        inferLoadingStage(state, logs)
-    }
-
-    fun triggerButtonAction(keyCode: String) {
-        when (keyCode.uppercase()) {
-            "LEFT_CLICK" -> {
-                clickPulseColor = Color.White
-                sessionManager.sendMouseButton("LEFT_CLICK", true, cursorNormX, cursorNormY)
-                sessionManager.sendMouseButton("LEFT_CLICK", false, cursorNormX, cursorNormY)
-            }
-            "RIGHT_CLICK" -> {
-                clickPulseColor = Color(0xFFFFB74D)
-                sessionManager.sendMouseButton("RIGHT_CLICK", true, cursorNormX, cursorNormY)
-                sessionManager.sendMouseButton("RIGHT_CLICK", false, cursorNormX, cursorNormY)
-            }
-            else -> {
-                sessionManager.sendKeyEvent(keyCode, true)
-                sessionManager.sendKeyEvent(keyCode, false)
-            }
-        }
+    fun handleVirtualButtonState(keyCode: String, pressed: Boolean) {
+        sessionManager.inputController.dispatchVirtualControl(keyCode, pressed)
     }
 
     fun toggleSystemKeyboard() {
@@ -333,30 +331,48 @@ fun GameSessionScreen(
         val surfaceWidthPx = remember(maxWidth, density) { with(density) { maxWidth.toPx().coerceAtLeast(1f) } }
         val surfaceHeightPx = remember(maxHeight, density) { with(density) { maxHeight.toPx().coerceAtLeast(1f) } }
 
-        // Superficie central conectada al servidor X11 embebido
-        AndroidView(
-            factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    setBackgroundColor(android.graphics.Color.BLACK)
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            sessionManager.attachSurfaceHolder(holder)
+        // Superficie central conectada al servidor X11 embebido con OnTouchListener físico directo.
+        // Envuelta en un Box negro con windowInsetsPadding(WindowInsets.displayCutout) cuando avoidCutout está activo
+        // para que la cámara frontal nunca tape opciones del juego y las coordenadas de MotionEvent (locales a v) sean exactas.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .then(if (avoidCutout) Modifier.windowInsetsPadding(WindowInsets.displayCutout) else Modifier)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        setWillNotDraw(true)
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        setOnTouchListener { v, motionEvent ->
+                            if (editMode || showQuickMenu || showTerminalPanel || showDisplayDialog) {
+                                false
+                            } else {
+                                sessionManager.inputController.handleSurfaceTouch(motionEvent, v.width, v.height)
+                            }
                         }
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                sessionManager.attachSurfaceHolder(holder)
+                            }
 
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                            sessionManager.attachSurfaceHolder(holder)
-                        }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                sessionManager.attachSurfaceHolder(holder)
+                            }
 
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            sessionManager.attachSurfaceHolder(null)
-                        }
-                    })
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+                            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                sessionManager.attachSurfaceHolder(null)
+                            }
+                        })
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
-        // Campo oculto para recibir teclas del teclado virtual del sistema
+        // Campo oculto para recibir teclas del teclado virtual de Android (IME)
         if (virtualKeyboardVisible) {
             BasicTextField(
                 value = keyboardBuffer,
@@ -364,13 +380,11 @@ fun GameSessionScreen(
                     if (updated.length > keyboardBuffer.length) {
                         val added = updated.substring(keyboardBuffer.length)
                         added.forEach { ch ->
-                            val token = if (ch == '\n') "ENTER" else ch.uppercaseChar().toString()
-                            sessionManager.sendKeyEvent(token, true)
-                            sessionManager.sendKeyEvent(token, false)
+                            sessionManager.inputController.dispatchCharacterTap(ch)
                         }
                     } else if (updated.length < keyboardBuffer.length) {
-                        sessionManager.sendKeyEvent("BACKSPACE", true)
-                        sessionManager.sendKeyEvent("BACKSPACE", false)
+                        sessionManager.inputController.dispatchVirtualControl("BACKSPACE", true)
+                        sessionManager.inputController.dispatchVirtualControl("BACKSPACE", false)
                     }
                     keyboardBuffer = updated.takeLast(32)
                 },
@@ -378,64 +392,14 @@ fun GameSessionScreen(
                     .size(1.dp)
                     .alpha(0f)
                     .focusRequester(keyboardFocusRequester)
-            )
-        }
-
-        // Panel táctil / ratón interactivo (desactivado en modo editar o con menús abiertos)
-        if (!editMode && !showQuickMenu && !showTerminalPanel && !showDisplayDialog && state == SessionState.RUNNING) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(surfaceWidthPx, surfaceHeightPx) {
-                        detectTapGestures(
-                            onTap = { offset ->
-                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
-                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
-                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
-                                triggerButtonAction("LEFT_CLICK")
-                            },
-                            onDoubleTap = { offset ->
-                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
-                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
-                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
-                                triggerButtonAction("LEFT_CLICK")
-                                triggerButtonAction("LEFT_CLICK")
-                            },
-                            onLongPress = { offset ->
-                                cursorNormX = (offset.x / surfaceWidthPx).coerceIn(0f, 1f)
-                                cursorNormY = (offset.y / surfaceHeightPx).coerceIn(0f, 1f)
-                                sessionManager.sendPointerMove(cursorNormX, cursorNormY)
-                                triggerButtonAction("RIGHT_CLICK")
-                            }
-                        )
-                    }
-                    .pointerInput(surfaceWidthPx, surfaceHeightPx) {
-                        detectDragGestures { change, dragAmount ->
-                            change.consume()
-                            cursorNormX = (cursorNormX + dragAmount.x / surfaceWidthPx).coerceIn(0f, 1f)
-                            cursorNormY = (cursorNormY + dragAmount.y / surfaceHeightPx).coerceIn(0f, 1f)
-                            sessionManager.sendPointerMove(cursorNormX, cursorNormY)
+                    .onPreviewKeyEvent { keyEv ->
+                        val nativeKey = keyEv.nativeKeyEvent.keyCode
+                        when (keyEv.type) {
+                            KeyEventType.KeyDown -> sessionManager.inputController.dispatchAndroidKeyEvent(nativeKey, true)
+                            KeyEventType.KeyUp -> sessionManager.inputController.dispatchAndroidKeyEvent(nativeKey, false)
+                            else -> false
                         }
                     }
-            )
-        }
-
-        // Cursor visual sutil
-        if (controlsVisible && firstFrameConfirmed && !editMode) {
-            val cursorSizePx = with(density) { 18.dp.toPx() }
-            val cursorColor = clickPulseColor ?: Color.White
-            Box(
-                modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            x = (cursorNormX * surfaceWidthPx - cursorSizePx / 2f).roundToInt(),
-                            y = (cursorNormY * surfaceHeightPx - cursorSizePx / 2f).roundToInt()
-                        )
-                    }
-                    .size(if (clickPulseColor != null) 22.dp else 18.dp)
-                    .clip(CircleShape)
-                    .background(cursorColor.copy(alpha = if (clickPulseColor != null) 0.5f else 0.2f))
-                    .border(1.5.dp, cursorColor.copy(alpha = 0.85f), CircleShape)
             )
         }
 
@@ -464,90 +428,16 @@ fun GameSessionScreen(
             return@BoxWithConstraints
         }
 
-        // 1. Pantalla de carga real (Loading...) mientras no haya primer frame confirmado
-        val showLoadingOverlay = (state == SessionState.PREPARING || (state == SessionState.RUNNING && !firstFrameConfirmed))
-        if (showLoadingOverlay && !showTerminalPanel && !showQuickMenu) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp),
-                    modifier = Modifier.padding(horizontal = 32.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(64.dp)
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(Color(0xFF1A1D22))
-                            .border(1.dp, Color(0xFF2D333B), RoundedCornerShape(18.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SportsEsports,
-                            contentDescription = "UniPlayer+",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
-                    Text(
-                        text = "UniPlayer+",
-                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                        color = Color.White
-                    )
-                    CircularProgressIndicator(
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = Color(0xFF262B33),
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(28.dp)
-                    )
-                    Text(
-                        text = "Loading...",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Medium),
-                        color = Color.White.copy(alpha = 0.92f)
-                    )
-                    Text(
-                        text = loadingStage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF9AA3B0),
-                        textAlign = TextAlign.Center
-                    )
-                    if (stalledTimeoutReached) {
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF1B1F26).copy(alpha = 0.92f))
-                                .border(1.dp, UniWarning.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Text(
-                                text = "El proceso lleva más de 15 s sin mostrar salida gráfica.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = UniWarning,
-                                textAlign = TextAlign.Center
-                            )
-                            Button(
-                                onClick = { showTerminalPanel = true },
-                                shape = RoundedCornerShape(50),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary
-                                ),
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
-                            ) {
-                                Text("Ver Terminal / Logs", style = MaterialTheme.typography.labelMedium)
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // 1. Pantalla de carga cinematográfica estilo consola (sin textos técnicos ni cajas)
+        val isLoadingActive = (state == SessionState.IDLE || state == SessionState.PREPARING || state == SessionState.RUNNING) &&
+            !showTerminalPanel && !showQuickMenu
+        GameLoadingScreen(
+            game = game,
+            progress = loadingProgress,
+            isActive = isLoadingActive,
+            firstFrameReady = firstFrameConfirmed,
+            modifier = Modifier.fillMaxSize()
+        )
 
         // Aviso discreto si terminó con ERROR o STOPPED sin frame
         if ((state == SessionState.ERROR || (state == SessionState.STOPPED && !firstFrameConfirmed)) &&
@@ -578,16 +468,16 @@ fun GameSessionScreen(
                     )
                     Text(
                         text = if (state == SessionState.ERROR) {
-                            "Error al iniciar el contenedor"
+                            "No se pudo iniciar el juego."
                         } else {
-                            "Sesión detenida sin salida gráfica"
+                            "El juego se ha cerrado."
                         },
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = Color.White,
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = loadingStage,
+                        text = "Puedes revisar el registro si necesitas diagnóstico.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF9AA3B0),
                         textAlign = TextAlign.Center
@@ -777,11 +667,22 @@ fun GameSessionScreen(
         }
 
         // 2. Controles táctiles minimalistas translúcidos (D-Pad rombo + 4 botones circulares)
+        // Redimensionamiento automático según orientación (Horizontal vs Vertical)
         if ((controlsVisible || editMode) && !showTerminalPanel) {
+            val isPortraitScreen = maxHeight > maxWidth
+            val responsiveScale = if (isPortraitScreen) {
+                (maxWidth.value / 430f).coerceIn(0.72f, 0.92f)
+            } else {
+                (minOf(maxWidth.value, maxHeight.value) / 390f).coerceIn(0.88f, 1.12f)
+            }
             // D-Pad en rombo (esquina inferior izquierda, arrastrable en modo edición)
             val dpadBaseDp = 128.dp
-            val dpadSizeDp = dpadBaseDp * controlLayout.dpadScale
+            val dpadSizeDp = dpadBaseDp * controlLayout.dpadScale * responsiveScale
             val dpadSizePx = with(density) { dpadSizeDp.toPx() }
+            val dpadX = (controlLayout.dpadXPercent * surfaceWidthPx - dpadSizePx / 2f)
+                .coerceIn(8f, (surfaceWidthPx - dpadSizePx - 8f).coerceAtLeast(8f))
+            val dpadY = (controlLayout.dpadYPercent * surfaceHeightPx - dpadSizePx / 2f)
+                .coerceIn(8f, (surfaceHeightPx - dpadSizePx - 8f).coerceAtLeast(8f))
             DiamondDpad(
                 alpha = controlLayout.dpadAlpha,
                 size = dpadSizeDp,
@@ -789,8 +690,8 @@ fun GameSessionScreen(
                 modifier = Modifier
                     .offset {
                         IntOffset(
-                            x = (controlLayout.dpadXPercent * surfaceWidthPx - dpadSizePx / 2f).roundToInt(),
-                            y = (controlLayout.dpadYPercent * surfaceHeightPx - dpadSizePx / 2f).roundToInt()
+                            x = dpadX.roundToInt(),
+                            y = dpadY.roundToInt()
                         )
                     }
                     .then(
@@ -810,18 +711,21 @@ fun GameSessionScreen(
                             Modifier
                         }
                     ),
-                onDirectionPress = { dir ->
+                onDirectionState = { dir, pressed ->
                     if (!editMode) {
-                        sessionManager.sendKeyEvent(dir, true)
-                        sessionManager.sendKeyEvent(dir, false)
+                        handleVirtualButtonState(dir, pressed)
                     }
                 }
             )
 
-            // 4 botones circulares translúcidos (personalizables y arrastrables)
+            // 4 botones circulares translúcidos (multitouch: pressed=true en DOWN, pressed=false en UP/CANCEL)
             controlLayout.buttons.forEach { btn ->
-                val btnSizeDp = 52.dp * btn.scale
+                val btnSizeDp = 52.dp * btn.scale * responsiveScale
                 val btnSizePx = with(density) { btnSizeDp.toPx() }
+                val btnX = (btn.xPercent * surfaceWidthPx - btnSizePx / 2f)
+                    .coerceIn(8f, (surfaceWidthPx - btnSizePx - 8f).coerceAtLeast(8f))
+                val btnY = (btn.yPercent * surfaceHeightPx - btnSizePx / 2f)
+                    .coerceIn(8f, (surfaceHeightPx - btnSizePx - 8f).coerceAtLeast(8f))
                 CircularActionButton(
                     config = btn,
                     size = btnSizeDp,
@@ -829,8 +733,8 @@ fun GameSessionScreen(
                     modifier = Modifier
                         .offset {
                             IntOffset(
-                                x = (btn.xPercent * surfaceWidthPx - btnSizePx / 2f).roundToInt(),
-                                y = (btn.yPercent * surfaceHeightPx - btnSizePx / 2f).roundToInt()
+                                x = btnX.roundToInt(),
+                                y = btnY.roundToInt()
                             )
                         }
                         .then(
@@ -849,11 +753,22 @@ fun GameSessionScreen(
                                     }
                                     .clickable { editingTargetId = btn.id }
                             } else {
-                                Modifier.clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null
-                                ) {
-                                    triggerButtonAction(btn.keyCode)
+                                Modifier.pointerInput(btn.id, btn.keyCode) {
+                                    awaitPointerEventScope {
+                                        var isDown = false
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            val anyPressed = ev.changes.any { it.pressed }
+                                            if (anyPressed && !isDown) {
+                                                isDown = true
+                                                handleVirtualButtonState(btn.keyCode, true)
+                                            } else if (!anyPressed && isDown) {
+                                                isDown = false
+                                                handleVirtualButtonState(btn.keyCode, false)
+                                            }
+                                            ev.changes.forEach { it.consume() }
+                                        }
+                                    }
                                 }
                             }
                         )
@@ -966,6 +881,110 @@ fun GameSessionScreen(
                         }
                     }
 
+                    // Selector de modo de puntero (Táctil Directo vs Touchpad estilo Linux Mint)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Modo de entrada",
+                                color = Color.White.copy(alpha = 0.85f),
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                            Text(
+                                text = pointerMode.label,
+                                color = MaterialTheme.colorScheme.primary,
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PointerMode.entries.forEach { mode ->
+                                val selected = pointerMode == mode
+                                Button(
+                                    onClick = {
+                                        pointerMode = mode
+                                        sessionManager.inputController.pointerMode = mode
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (selected) MaterialTheme.colorScheme.primary else Color(0xFF2B3038),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (mode == PointerMode.TOUCH_DIRECT) "Táctil Directo" else "Touchpad",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                        if (pointerMode == PointerMode.TOUCHPAD_CURSOR) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Sensibilidad cursor",
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    text = String.format("%.2fx", touchpadSensitivity),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                            Slider(
+                                value = touchpadSensitivity,
+                                onValueChange = { v ->
+                                    touchpadSensitivity = v
+                                    sessionManager.inputController.touchpadSensitivity = v
+                                },
+                                valueRange = 0.5f..3.0f,
+                                colors = SliderDefaults.colors(
+                                    thumbColor = MaterialTheme.colorScheme.primary,
+                                    activeTrackColor = MaterialTheme.colorScheme.primary
+                                )
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF1F2329))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Evitar cámara (Notch)",
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium)
+                        )
+                        Switch(
+                            checked = avoidCutout,
+                            onCheckedChange = { avoidCutout = it }
+                        )
+                    }
+
                     QuickMenuRow(
                         icon = if (audioMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
                         label = if (audioMuted) "Activar audio" else "Silenciar audio",
@@ -1011,6 +1030,19 @@ fun GameSessionScreen(
                         onClick = {
                             showQuickMenu = false
                             showTerminalPanel = true
+                        }
+                    )
+                    QuickMenuRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        label = "Prueba de humo (winecfg)",
+                        onClick = {
+                            showQuickMenu = false
+                            scope.launch(Dispatchers.IO) {
+                                sessionManager.launchSmokeTest(game, currentSettings, "winecfg")
+                            }
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Iniciando prueba de humo: winecfg")
+                            }
                         }
                     )
                     QuickMenuRow(
@@ -1279,7 +1311,7 @@ private fun DiamondDpad(
     size: androidx.compose.ui.unit.Dp,
     editMode: Boolean,
     modifier: Modifier = Modifier,
-    onDirectionPress: (String) -> Unit
+    onDirectionState: (String, Boolean) -> Unit
 ) {
     val keySize = size * 0.34f
     Box(
@@ -1300,7 +1332,7 @@ private fun DiamondDpad(
             modifier = Modifier
                 .size(keySize)
                 .align(Alignment.TopCenter),
-            onClick = { onDirectionPress("UP") }
+            onStateChange = { pressed -> onDirectionState("UP", pressed) }
         )
         DpadKeyButton(
             icon = Icons.Rounded.KeyboardArrowDown,
@@ -1308,7 +1340,7 @@ private fun DiamondDpad(
             modifier = Modifier
                 .size(keySize)
                 .align(Alignment.BottomCenter),
-            onClick = { onDirectionPress("DOWN") }
+            onStateChange = { pressed -> onDirectionState("DOWN", pressed) }
         )
         DpadKeyButton(
             icon = Icons.Rounded.KeyboardArrowLeft,
@@ -1316,7 +1348,7 @@ private fun DiamondDpad(
             modifier = Modifier
                 .size(keySize)
                 .align(Alignment.CenterStart),
-            onClick = { onDirectionPress("LEFT") }
+            onStateChange = { pressed -> onDirectionState("LEFT", pressed) }
         )
         DpadKeyButton(
             icon = Icons.Rounded.KeyboardArrowRight,
@@ -1324,7 +1356,7 @@ private fun DiamondDpad(
             modifier = Modifier
                 .size(keySize)
                 .align(Alignment.CenterEnd),
-            onClick = { onDirectionPress("RIGHT") }
+            onStateChange = { pressed -> onDirectionState("RIGHT", pressed) }
         )
     }
 }
@@ -1334,14 +1366,30 @@ private fun DpadKeyButton(
     icon: ImageVector,
     description: String,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    onStateChange: (Boolean) -> Unit
 ) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(Color(0xFF1E1E1E).copy(alpha = 0.85f))
             .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
+            .pointerInput(description) {
+                awaitPointerEventScope {
+                    var isDown = false
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val anyPressed = ev.changes.any { it.pressed }
+                        if (anyPressed && !isDown) {
+                            isDown = true
+                            onStateChange(true)
+                        } else if (!anyPressed && isDown) {
+                            isDown = false
+                            onStateChange(false)
+                        }
+                        ev.changes.forEach { it.consume() }
+                    }
+                }
+            },
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -1479,7 +1527,7 @@ private fun DisplaySettingsDialog(
                 )
                 Text("Escalado", style = MaterialTheme.typography.labelMedium, color = Color(0xFF9AA3B0))
                 OptionChipsRow(
-                    options = listOf("Ajustar", "Llenar"),
+                    options = listOf("Llenar pantalla", "Ajustar"),
                     selected = scaling,
                     onSelect = { scaling = it }
                 )
