@@ -359,7 +359,7 @@ fun GameSessionScreen(
                             }
 
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                sessionManager.attachSurfaceHolder(holder)
+                                sessionManager.attachSurfaceHolder(holder, width, height)
                             }
 
                             override fun surfaceDestroyed(holder: SurfaceHolder) {

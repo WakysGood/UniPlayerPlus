@@ -975,7 +975,7 @@ class EmbeddedX11Server(
                     }
                     onLog("X11 MapWindow wid=0x${wid.toString(16)} (${win?.width ?: 0}x${win?.height ?: 0})")
                     notifyWindowOwnerAndSelf(wid) { c ->
-                        c.sendMapNotifyEvent(wid)
+                        c.sendMapNotifyEvent(wid, win?.overrideRedirect == true)
                         if (win != null) {
                             c.sendConfigureNotifyEvent(win)
                         }
@@ -1698,14 +1698,14 @@ class EmbeddedX11Server(
             sendBytes(ev.array())
         }
 
-        private fun sendMapNotifyEvent(wid: Int) {
+        private fun sendMapNotifyEvent(wid: Int, overrideRedirect: Boolean = false) {
             val ev = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
             ev.put(19) // MapNotify
             ev.put(0)
             ev.putShort(seq.toShort())
             ev.putInt(wid) // event
             ev.putInt(wid) // window
-            ev.put(0) // override-redirect
+            ev.put(if (overrideRedirect) 1 else 0) // override-redirect
             ev.put(ByteArray(19))
             sendBytes(ev.array())
         }
@@ -1723,7 +1723,7 @@ class EmbeddedX11Server(
             ev.putShort(win.width.toShort())
             ev.putShort(win.height.toShort())
             ev.putShort(0) // border-width
-            ev.put(0) // override-redirect
+            ev.put(if (win.overrideRedirect) 1 else 0) // override-redirect
             ev.put(ByteArray(5))
             sendBytes(ev.array())
         }

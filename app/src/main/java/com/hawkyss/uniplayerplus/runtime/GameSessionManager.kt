@@ -49,12 +49,13 @@ class GameSessionManager(context: Context) {
     private val sessionLock = Any()
     private var activeProcess: Process? = null
     private var x11Server: EmbeddedX11Server? = null
+    private var lorieServer: LorieX11Server? = null
     private var virglServer: VirGLRendererComponent? = null
     private var vortekServer: VortekRendererComponent? = null
     private var pulseAudioServer: EmbeddedPulseAudioServer? = null
     private val debugBridge = LocalDebugBridge(sessionManager = this)
     val inputController = InputController(
-        sinkProvider = { x11Server },
+        sinkProvider = { lorieServer ?: x11Server },
         onLog = { line -> appendLog(line) }
     )
     private var attachedSurfaceHolder: SurfaceHolder? = null
@@ -81,6 +82,7 @@ class GameSessionManager(context: Context) {
     val detectedPortrait: StateFlow<Boolean?> = _detectedPortrait.asStateFlow()
 
     fun setScalingMode(preserveAspect: Boolean) {
+        lorieServer?.preserveAspectRatio = preserveAspect
         x11Server?.updateScalingMode(preserveAspect)
     }
 
@@ -143,8 +145,9 @@ class GameSessionManager(context: Context) {
     private val _containerStatus = MutableStateFlow<ContainerStatus?>(null)
     val containerStatus: StateFlow<ContainerStatus?> = _containerStatus.asStateFlow()
 
-    fun attachSurfaceHolder(holder: SurfaceHolder?) {
+    fun attachSurfaceHolder(holder: SurfaceHolder?, width: Int = 0, height: Int = 0) {
         attachedSurfaceHolder = holder
+        lorieServer?.attachSurfaceHolder(holder, width, height)
         x11Server?.attachSurfaceHolder(holder)
     }
 
@@ -659,6 +662,8 @@ class GameSessionManager(context: Context) {
         vortekServer = null
         virglServer?.stop()
         virglServer = null
+        lorieServer?.stop()
+        lorieServer = null
         x11Server?.stop()
         x11Server = null
         _firstFrameReady.value = false
@@ -692,7 +697,7 @@ class GameSessionManager(context: Context) {
         json.put("state", _state.value.name)
         json.put("firstFrameReady", _firstFrameReady.value)
         json.put("gameTitle", _launchSpec.value?.detection?.executableName ?: "")
-        json.put("x11", x11Server?.getDiagStatus() ?: "off")
+        json.put("x11", lorieServer?.getDiagStatus() ?: x11Server?.getDiagStatus() ?: "off")
         json.put("vortek", vortekServer?.getDiagStatus() ?: "off")
         json.put("virgl", virglServer?.getDiagStatus() ?: "off")
         json.put("pulseAudio", pulseAudioServer?.getDiagStatus() ?: "off")
@@ -760,8 +765,10 @@ class GameSessionManager(context: Context) {
                 val comm = runCatching { File(dir, "comm").readText().trim() }.getOrNull() ?: continue
                 val lower = comm.lowercase(Locale.ROOT)
                 if (lower == "libproot.so" ||
+                    lower == "box64" ||
                     lower == "wineserver" ||
                     lower == "wine" ||
+                    lower == "wine64" ||
                     lower == "wineboot.exe" ||
                     lower == "services.exe" ||
                     lower == "winedevice.exe" ||
@@ -821,19 +828,20 @@ class GameSessionManager(context: Context) {
         overrideExe: String?
     ) {
         _launchSpec.value = spec.copy(missingRuntimes = emptyList())
+        val translatorMode = bionicManager.selectTranslatorMode(spec)
         appendLog(
-            "Detección [BIONIC_NATIVE]: Unity=${spec.detection.isUnityProject}, " +
+            "Detección [BIONIC_NATIVE/$translatorMode]: Unity=${spec.detection.isUnityProject}, " +
                 "Backend=${spec.detection.backend.label}, Arch=${spec.detection.architecture}, " +
                 "ResNativa=${spec.detection.defaultScreenWidth ?: 0}x${spec.detection.defaultScreenHeight ?: 0} " +
                 "(${if (spec.detection.isPortrait) "Vertical" else "Horizontal"})"
         )
-        val prefixDir = bionicManager.resolveBionicPrefixDir(game.id)
+        val prefixDir = bionicManager.resolveBionicPrefixDir(game.id, translatorMode)
         val gameFolder = spec.detection.resolvedFolder ?: game.folderPath
-        if (!bionicManager.prepareEnvironment(prefixDir, gameFolder) { appendLog(it) }) {
+        runtimeManager.ensurePrefixDrivesAndX11Config(prefixDir) { appendLog(it) }
+        if (!bionicManager.prepareEnvironment(prefixDir, gameFolder, translatorMode) { appendLog(it) }) {
             _state.value = SessionState.ERROR
             return
         }
-        runtimeManager.ensurePrefixDrivesAndX11Config(prefixDir) { appendLog(it) }
         advanceLoadingProgress(0.18f)
 
         val isPortraitGame = spec.detection.isPortrait || !settings.defaultLandscape
@@ -846,22 +854,41 @@ class GameSessionManager(context: Context) {
         }
         _detectedPortrait.value = if (overrideExe.isNullOrBlank()) isPortraitGame else false
 
-        val server = EmbeddedX11Server(
+        val server = LorieX11Server(
             screenWidth = screenW,
             screenHeight = screenH,
+            tmpDir = bionicManager.tmpDir,
             onLog = { line -> appendLog(line) },
             onFirstFrame = {
                 _loadingProgress.value = 1f
                 _firstFrameReady.value = true
-            },
-            onWindowOrientationDetected = { isPortrait ->
-                _detectedPortrait.value = isPortrait
             }
         )
         server.attachSurfaceHolder(attachedSurfaceHolder)
-        server.setCursorVisible(inputController.pointerMode == PointerMode.TOUCHPAD_CURSOR)
-        server.start()
-        x11Server = server
+        val lorieStarted = server.start()
+        val displayStr = if (lorieStarted) {
+            lorieServer = server
+            server.displayString
+        } else {
+            appendLog("WARN: libXlorie no inició; usando EmbeddedX11Server como respaldo.")
+            val fallback = EmbeddedX11Server(
+                screenWidth = screenW,
+                screenHeight = screenH,
+                onLog = { line -> appendLog(line) },
+                onFirstFrame = {
+                    _loadingProgress.value = 1f
+                    _firstFrameReady.value = true
+                },
+                onWindowOrientationDetected = { isPortrait ->
+                    _detectedPortrait.value = isPortrait
+                }
+            )
+            fallback.attachSurfaceHolder(attachedSurfaceHolder)
+            fallback.setCursorVisible(inputController.pointerMode == PointerMode.TOUCHPAD_CURSOR)
+            fallback.start()
+            x11Server = fallback
+            fallback.displayString
+        }
 
         val disableAudio = File(containerManager.tmpDir, ".uni_no_audio").exists()
         val pulseDir = if (disableAudio) null else runtimeManager.ensurePulseAudioModulesInstalled { appendLog(it) }
@@ -885,17 +912,23 @@ class GameSessionManager(context: Context) {
             screenW = screenW,
             screenH = screenH,
             overrideExe = overrideExe,
-            bigCoreMaskHex = bigCoreMaskHex
+            bigCoreMaskHex = bigCoreMaskHex,
+            mode = translatorMode
         )
         val env = bionicManager.buildEnvironment(
             prefixDir = prefixDir,
-            displayString = server.displayString,
+            displayString = displayStr,
             nativeLibDir = containerManager.nativeLibDir,
             pulseSocketFile = pulseSocketHost,
-            disableAudio = disableAudio
+            disableAudio = disableAudio,
+            mode = translatorMode
         )
 
-        appendLog("Backend: BIONIC_NATIVE (0 PRoot, 0 Vortek, libvulkan_wrapper.so in-process)")
+        val modeLabel = when (translatorMode) {
+            BionicTranslatorMode.BOX64_X64 -> "Box64 0.4.4 Bionic + Wine x86_64 + DXVK 1.10.3 x64"
+            BionicTranslatorMode.FEX_ARM64EC -> "FEXCore ARM64EC + Proton ARM64EC + DXVK 1.10.3 Async"
+        }
+        appendLog("Backend: BIONIC_NATIVE [$modeLabel] (0 PRoot, 0 Vortek, libvulkan_wrapper.so in-process)")
         if (bigCoreMaskHex != null) {
             appendLog("Afinidad CPU aplicada: taskset 0x$bigCoreMaskHex (núcleos grandes).")
         }
@@ -912,7 +945,7 @@ class GameSessionManager(context: Context) {
         activeProcess = proc
         _state.value = SessionState.RUNNING
         advanceLoadingProgress(0.30f)
-        appendLog("Proceso Wine Bionic iniciado directamente (sin PRoot).")
+        appendLog("Proceso Wine Bionic ($translatorMode) iniciado directamente (sin PRoot).")
 
         Thread {
             try {
